@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 1.1.0
+ * Version 1.5.0 — Drive Concurrency Benchmark
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -547,9 +547,11 @@ const PHOTO_UPLOAD_TYPE = {
   part: 'PART'
 };
 
-// Parallel Drive upload profile v1.4.0. One API request can carry up to 24 photos;
+// Parallel Drive upload profile v1.5.0. One API request can carry up to 24 photos;
 // backend uploads Drive files in parallel groups while writing Sheets once.
 const QC_BATCH_MAX_FILES = 24;
+const QC_DRIVE_CONCURRENCY_OPTIONS = [8, 12, 16];
+const QC_DRIVE_CONCURRENCY_DEFAULT = 8;
 const QC_BATCH_TARGET_BYTES = 9 * 1024 * 1024;
 
 // Adaptive compression profile. Original files remain untouched in browser state.
@@ -642,6 +644,79 @@ function ensureQCProgressElement() {
   }
 
   return qcProgressElement;
+}
+
+function ensureQCDriveConcurrencyControl() {
+  if (!qcForm) return null;
+
+  let wrapper = document.getElementById('qc-drive-concurrency-control');
+  if (wrapper && wrapper.isConnected) return wrapper;
+
+  wrapper = document.createElement('div');
+  wrapper.id = 'qc-drive-concurrency-control';
+  wrapper.style.cssText = [
+    'display:flex',
+    'flex-wrap:wrap',
+    'align-items:center',
+    'gap:8px 12px',
+    'margin:12px 0',
+    'padding:10px 12px',
+    'border:1px solid #d7dce2',
+    'border-radius:10px',
+    'background:#f7f8fa',
+    'font-size:13px'
+  ].join(';');
+
+  const label = document.createElement('label');
+  label.htmlFor = 'qc-drive-concurrency';
+  label.textContent = 'Drive upload concurrency';
+  label.style.cssText = 'font-weight:600;color:#333';
+
+  const select = document.createElement('select');
+  select.id = 'qc-drive-concurrency';
+  select.name = 'qcDriveConcurrency';
+  select.style.cssText = [
+    'min-width:150px',
+    'padding:7px 9px',
+    'border:1px solid #c7cbd1',
+    'border-radius:7px',
+    'background:#fff',
+    'color:#222'
+  ].join(';');
+
+  QC_DRIVE_CONCURRENCY_OPTIONS.forEach(value => {
+    const option = document.createElement('option');
+    option.value = String(value);
+    option.textContent = value === 8
+      ? '8 — stabil (default)'
+      : `${value} — benchmark`;
+    select.appendChild(option);
+  });
+  select.value = String(QC_DRIVE_CONCURRENCY_DEFAULT);
+
+  const hint = document.createElement('small');
+  hint.textContent = 'Uji 8, 12, dan 16 pada transaksi QC terpisah. Jika muncul HTTP 403/429, ulangi dengan 8.';
+  hint.style.cssText = 'flex-basis:100%;color:#666;line-height:1.4';
+
+  wrapper.appendChild(label);
+  wrapper.appendChild(select);
+  wrapper.appendChild(hint);
+
+  if (qcSubmitButton && qcSubmitButton.parentNode) {
+    qcSubmitButton.parentNode.insertBefore(wrapper, qcSubmitButton);
+  } else {
+    qcForm.appendChild(wrapper);
+  }
+
+  return wrapper;
+}
+
+function getQCDriveConcurrency() {
+  const select = document.getElementById('qc-drive-concurrency');
+  const value = Number(select && select.value ? select.value : QC_DRIVE_CONCURRENCY_DEFAULT);
+  return QC_DRIVE_CONCURRENCY_OPTIONS.includes(value)
+    ? value
+    : QC_DRIVE_CONCURRENCY_DEFAULT;
 }
 
 function setQCProgress(message, state = 'info') {
@@ -1063,7 +1138,7 @@ async function prepareQCPhoto(item) {
   }
 }
 
-async function uploadQCPhotoBatch(items, transaction) {
+async function uploadQCPhotoBatch(items, transaction, driveConcurrency) {
   const preparationStartedAt = performance.now();
   const preparedPhotos = await Promise.all(items.map(prepareQCPhoto));
   const preparationMs = Math.round(performance.now() - preparationStartedAt);
@@ -1081,6 +1156,7 @@ async function uploadQCPhotoBatch(items, transaction) {
     retryPhotoIds: items
       .map(item => getPhotoId(item.file))
       .filter(photoId => qcRetryPhotoIds.has(photoId)),
+    driveConcurrency: driveConcurrency || QC_DRIVE_CONCURRENCY_DEFAULT,
     photos: preparedPhotos.map(photo => ({
       photoId: photo.photoId,
       photoType: photo.photoType,
@@ -1278,6 +1354,8 @@ async function submitQCForm(event) {
     }
   }
 
+  const selectedDriveConcurrency = getQCDriveConcurrency();
+
   qcSubmitting = true;
   setQCFormBusy(true, 'MENYIAPKAN QC...');
 
@@ -1375,7 +1453,8 @@ async function submitQCForm(event) {
       try {
         const batchResponse = await uploadQCPhotoBatch(
           batch,
-          pendingQCTransaction
+          pendingQCTransaction,
+          selectedDriveConcurrency
         );
         const results = batchResponse.results;
         batchMetrics = batchResponse.metrics;
@@ -1421,7 +1500,10 @@ async function submitQCForm(event) {
       if (batchMetrics) {
         const server = batchMetrics.server || {};
         const mb = value => (Number(value || 0) / (1024 * 1024)).toFixed(2);
-        diagnosticLine = `\nPrep ${batchMetrics.preparationMs} ms | API ${batchMetrics.apiRoundTripMs} ms | Server ${server.totalMs ?? 'n/a'} ms | Drive ${server.driveMs ?? 'n/a'} ms (REST ${server.driveApiMs ?? 'n/a'} ms; recovery ${server.driveRecoveryMs ?? 'n/a'} ms; ${server.driveApiRequestCount ?? 'n/a'} file req; groups ${server.parallelGroupSize ?? 'n/a'}) | Sheets ${server.sheetWriteMs ?? 'n/a'} ms | ${mb(batchMetrics.originalBytes)} → ${mb(batchMetrics.uploadBytes)} MB (-${batchMetrics.savingPercent}%) | Cache ${server.cacheHit ? 'HIT' : 'MISS'}`;
+        const groupTrace = Array.isArray(server.driveGroups)
+          ? server.driveGroups.map(group => `${group.requestCount}req/${group.networkMs}ms`).join(', ')
+          : 'n/a';
+        diagnosticLine = `\nPrep ${batchMetrics.preparationMs} ms | API ${batchMetrics.apiRoundTripMs} ms | Server ${server.totalMs ?? 'n/a'} ms | Drive ${server.driveMs ?? 'n/a'} ms (build ${server.driveBuildMs ?? 'n/a'}; fetch ${server.driveNetworkMs ?? 'n/a'}; recovery ${server.driveRecoveryMs ?? 'n/a'}) | Concurrency ${server.requestedDriveConcurrency ?? selectedDriveConcurrency} (fetchAll max group ${server.maxFetchAllGroupSize ?? 'n/a'}) | Groups [${groupTrace}] | HTTP 403/429: ${server.rateLimitResponseCount ?? 0} | Sheets ${server.sheetWriteMs ?? 'n/a'} ms | ${mb(batchMetrics.originalBytes)} → ${mb(batchMetrics.uploadBytes)} MB (-${batchMetrics.savingPercent}%) | Cache ${server.cacheHit ? 'HIT' : 'MISS'}`;
       }
 
       setQCProgress(
@@ -1449,6 +1531,12 @@ async function submitQCForm(event) {
     const totalDriveMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.driveMs || 0), 0);
     const totalSheetMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.sheetWriteMs || 0), 0);
     const totalServerMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.totalMs || 0), 0);
+    const totalDriveBuildMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.driveBuildMs || 0), 0);
+    const totalDriveNetworkMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.driveNetworkMs || 0), 0);
+    const groupTrace = qcMetrics.flatMap(metric => Array.isArray(metric.server?.driveGroups) ? metric.server.driveGroups : [])
+      .map(group => `${group.requestCount}req/${group.networkMs}ms`)
+      .join(', ');
+    const rateLimitResponses = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.rateLimitResponseCount || 0), 0);
     const totalSavingPercent = totalOriginalBytes > 0
       ? Math.max(0, Math.round((1 - totalUploadBytes / totalOriginalBytes) * 100))
       : 0;
@@ -1457,7 +1545,7 @@ async function submitQCForm(event) {
 
     clearCompletedQCForm();
     setQCProgress(
-      `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua ${completed} foto telah tersimpan.\n\nUKURAN FOTO: ${toMB(totalOriginalBytes)} → ${toMB(totalUploadBytes)} MB (-${totalSavingPercent}%)\nWAKTU PERSIAPAN: ${totalPrepareMs} ms\nWAKTU API: ${totalApiMs} ms\nWAKTU SERVER: ${totalServerMs} ms\n  - Drive total: ${totalDriveMs} ms\n  - Sheets: ${totalSheetMs} ms\nBATCH API: ${qcMetrics.length}\nCACHE: ${cacheHits}/${qcMetrics.length} batch HIT`,
+      `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua ${completed} foto telah tersimpan.\n\nUKURAN FOTO: ${toMB(totalOriginalBytes)} → ${toMB(totalUploadBytes)} MB (-${totalSavingPercent}%)\nWAKTU PERSIAPAN: ${totalPrepareMs} ms\nWAKTU API: ${totalApiMs} ms\nWAKTU SERVER: ${totalServerMs} ms\n  - Drive total: ${totalDriveMs} ms\n  - Drive build: ${totalDriveBuildMs} ms\n  - Drive fetch: ${totalDriveNetworkMs} ms\n  - Sheets: ${totalSheetMs} ms\nDRIVE CONCURRENCY: ${selectedDriveConcurrency}\nDRIVE GROUPS: [${groupTrace}]\nHTTP 403/429: ${rateLimitResponses}\nBATCH API: ${qcMetrics.length}\nCACHE: ${cacheHits}/${qcMetrics.length} batch HIT`,
       'success'
     );
   } catch (error) {
@@ -1482,6 +1570,7 @@ if (qcForm) {
   qcSubmitButton = qcForm.querySelector(
     'button[type="submit"], input[type="submit"]'
   );
+  ensureQCDriveConcurrencyControl();
   qcForm.addEventListener('submit', submitQCForm);
 }
 
@@ -1508,5 +1597,5 @@ window.addEventListener('beforeunload', event => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC ADAPTIVE SPEED 1.3.0'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC CONCURRENCY BENCHMARK 1.5.0'
 );
