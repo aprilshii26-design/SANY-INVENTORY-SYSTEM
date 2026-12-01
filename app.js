@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 1.9.2 — Optional Picking List + Hidden Fixed Concurrency 8
+ * Version 1.9.3 — Optional Picking List + Fixed Concurrency 8 + PWA Cache Refresh
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -20,6 +20,9 @@ const INVENTORY_API_URL =
   'https://script.google.com/macros/s/AKfycbyp8c-1v-sJkJxwa02nR5BpQdipayr82sotT9fha_7IkXX4nFRCt-xHI-gCP-nM0q8dpg/exec';
 
 const views = [...document.querySelectorAll('.view')];
+
+// Remove legacy v1.9.0 dynamically injected concurrency control if present.
+document.getElementById('qc-drive-concurrency-control')?.remove();
 
 const loginButton =
   document.getElementById('google-login-btn');
@@ -1616,5 +1619,5 @@ window.addEventListener('beforeunload', event => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - PWA OPTIONAL PICKING LIST 1.9.0'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - PWA OPTIONAL PICKING LIST 1.9.3'
 );
