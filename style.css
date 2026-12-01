@@ -426,3 +426,11 @@ footer.sany-footer {
 
 /* Operational concurrency is fixed at 8 and is not user-configurable. */
 #qc-drive-concurrency-control { display: none !important; }
+
+
+/* Operational profile is fixed at Drive concurrency 8. Hide legacy controls. */
+#qc-drive-concurrency-control,
+.qc-drive-concurrency-control,
+[data-qc-drive-concurrency-control] {
+  display: none !important;
+}
