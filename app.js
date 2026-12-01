@@ -147,7 +147,7 @@ function isTrustedAppsScriptOrigin(origin) {
 // ==========================================
 
 
-const INVENTORY_API_TIMEOUT_MS = 180000;
+const INVENTORY_API_TIMEOUT_MS = 240000;
 
 function callInventoryApi(action, data = {}) {
   return new Promise((resolve, reject) => {
@@ -547,6 +547,11 @@ const PHOTO_UPLOAD_TYPE = {
   part: 'PART'
 };
 
+// Empat foto per request sebagai titik awal yang aman.
+// Batch berikutnya tetap dikirim berurutan agar tidak berebut ScriptLock.
+const QC_BATCH_MAX_FILES = 4;
+const QC_BATCH_TARGET_BYTES = 6 * 1024 * 1024;
+
 // Photo ID stabil selama sesi halaman ini. Jika request timeout,
 // retry akan menggunakan Photo ID yang sama (idempotent di backend).
 const photoIds = new WeakMap();
@@ -864,37 +869,62 @@ function fileToDataUrl(file) {
   });
 }
 
-async function uploadOneQCPhoto(file, kind, transaction) {
-  const photoId = getPhotoId(file);
+async function uploadQCPhotoBatch(items, transaction) {
+  const preparedPhotos = await Promise.all(items.map(async item => {
+    const file = item.file;
+    if (!SUPPORTED_PHOTO_MIME.test(file.type || '')) {
+      throw new Error(`Format file ${file.name} tidak didukung.`);
+    }
 
-  if (uploadedPhotoIds.has(photoId)) {
-    return { skipped: true, photoId };
-  }
+    return {
+      photoId: getPhotoId(file),
+      photoType: PHOTO_UPLOAD_TYPE[item.kind],
+      fileName: file.name || `${getPhotoId(file)}.jpg`,
+      mimeType: file.type,
+      base64: await fileToDataUrl(file)
+    };
+  }));
 
-  if (!SUPPORTED_PHOTO_MIME.test(file.type || '')) {
-    throw new Error(`Format file ${file.name} tidak didukung.`);
-  }
-
-  const base64 = await fileToDataUrl(file);
-  const response = await callInventoryApi('UPLOAD_QC_PHOTO', {
-    photoId: photoId,
+  const response = await callInventoryApi('UPLOAD_QC_BATCH', {
     qcTransactionId: transaction.qcTransactionId,
     folderId: transaction.folderId,
     doNumber: transaction.doNumber,
     pickingList: transaction.pickingList,
-    photoType: PHOTO_UPLOAD_TYPE[kind],
-    fileName: file.name || `${photoId}.jpg`,
-    mimeType: file.type,
-    base64: base64,
-    remarks: transaction.remarks || ''
+    remarks: transaction.remarks || '',
+    photos: preparedPhotos
   });
 
-  if (!response.upload || response.upload.ok !== true) {
-    throw new Error(`Server belum mengonfirmasi upload ${file.name}.`);
+  if (!response.uploadBatch || !Array.isArray(response.uploadBatch.results)) {
+    throw new Error('Respons UPLOAD_QC_BATCH tidak memiliki daftar hasil foto.');
   }
 
-  uploadedPhotoIds.add(photoId);
-  return response.upload;
+  return response.uploadBatch.results;
+}
+
+function createQCPhotoBatches(items) {
+  const batches = [];
+  let current = [];
+  let currentBytes = 0;
+
+  items.forEach(item => {
+    const size = Number(item.file.size || 0);
+    const wouldExceedBytes = current.length > 0 &&
+      currentBytes + size > QC_BATCH_TARGET_BYTES;
+    const wouldExceedCount = current.length >= QC_BATCH_MAX_FILES;
+
+    if (wouldExceedBytes || wouldExceedCount) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+
+    // File yang ukurannya besar dikirim sendiri sebagai satu batch.
+    current.push(item);
+    currentBytes += size;
+  });
+
+  if (current.length) batches.push(current);
+  return batches;
 }
 
 function getPendingPhotos() {
@@ -996,6 +1026,17 @@ async function submitQCForm(event) {
   const unsupported = allFiles.filter(item =>
     !SUPPORTED_PHOTO_MIME.test(item.file.type || '')
   );
+
+  const tooLargeFiles = allFiles.filter(item =>
+    Number(item.file.size || 0) > 12 * 1024 * 1024
+  );
+
+  if (tooLargeFiles.length) {
+    alert(
+      `Ada ${tooLargeFiles.length} foto berukuran lebih dari 12 MB. Foto tersebut perlu diperkecil terlebih dahulu agar pengiriman ke Apps Script stabil. Foto tidak dikompres otomatis oleh sistem.`
+    );
+    return;
+  }
 
   if (unsupported.length) {
     alert(
@@ -1102,34 +1143,69 @@ async function submitQCForm(event) {
       return;
     }
 
-    for (const item of pendingPhotos) {
-      const displayIndex = completed + failed + 1;
+    const batches = createQCPhotoBatches(pendingPhotos);
+    let processedBeforeBatch = 0;
+
+    for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+      const batch = batches[batchIndex];
+      const batchStart = processedBeforeBatch + 1;
+      const batchEnd = processedBeforeBatch + batch.length;
+
       setQCProgress(
-        `QC ${pendingQCTransaction.qcTransactionId}\nUpload ${displayIndex}/${total}\n${item.file.name || 'Foto'}\nMohon jangan tutup halaman selama proses berlangsung.`,
+        `QC ${pendingQCTransaction.qcTransactionId}\nBatch ${batchIndex + 1}/${batches.length}\nMenyiapkan foto ${batchStart}-${batchEnd} dari ${total}...`,
         'info'
       );
 
       try {
-        await uploadOneQCPhoto(
-          item.file,
-          item.kind,
+        const results = await uploadQCPhotoBatch(
+          batch,
           pendingQCTransaction
         );
-        completed++;
-        renderPhotos(item.kind);
-      } catch (error) {
-        failed++;
-        errors.push(`${item.file.name || 'Foto'}: ${error.message}`);
-        console.error('QC photo upload failed:', item.file.name, error);
+        const resultById = new Map(
+          results.map(result => [String(result.photoId), result])
+        );
+
+        for (const item of batch) {
+          const photoId = getPhotoId(item.file);
+          const result = resultById.get(photoId);
+
+          if (result && result.ok === true) {
+            uploadedPhotoIds.add(photoId);
+            completed++;
+            renderPhotos(item.kind);
+          } else {
+            failed++;
+            errors.push(
+              `${item.file.name || 'Foto'}: ${result?.message || 'Server tidak mengonfirmasi foto ini.'}`
+            );
+          }
+        }
+      } catch (batchError) {
+        // Bila respons request hilang, jangan tandai sukses.
+        // Retry memakai Photo ID yang sama dan backend akan memulihkan
+        // file/log yang sebelumnya sempat tersimpan.
+        for (const item of batch) {
+          failed++;
+          errors.push(
+            `${item.file.name || 'Foto'}: ${batchError.message || 'Request batch gagal.'}`
+          );
+        }
+        console.error('QC batch upload failed:', batchError);
       }
+
+      processedBeforeBatch += batch.length;
+      setQCProgress(
+        `QC ${pendingQCTransaction.qcTransactionId}\nBatch ${batchIndex + 1}/${batches.length} selesai\nBerhasil: ${uploadedPhotoIds.size}\nGagal/perlu retry: ${failed}\nSisa antrean: ${Math.max(0, total - completed - failed)}`,
+        failed > 0 ? 'error' : 'info'
+      );
     }
 
     if (failed > 0) {
       const alreadyUploaded = uploadedPhotoIds.size;
-      const sampleErrors = errors.slice(0, 5).join('\n');
+      const sampleErrors = errors.slice(0, 8).join('\n');
 
       setQCProgress(
-        `UPLOAD BELUM SELESAI\nQC ID: ${pendingQCTransaction.qcTransactionId}\nBerhasil pada proses ini: ${completed}\nGagal pada proses ini: ${failed}\nTotal sudah tersimpan: ${alreadyUploaded}\n\nFoto yang berhasil tidak akan di-upload ulang. Tekan SUBMIT QC lagi untuk mencoba foto yang gagal.\n\n${sampleErrors}`,
+        `UPLOAD BELUM SELESAI\nQC ID: ${pendingQCTransaction.qcTransactionId}\nBerhasil pada proses ini: ${completed}\nGagal/perlu retry: ${failed}\nTotal sudah tersimpan: ${alreadyUploaded}\n\nFoto yang berhasil tidak akan di-upload ulang. Tekan SUBMIT QC lagi untuk mencoba foto yang gagal.\n\n${sampleErrors}`,
         'error'
       );
       return;
@@ -1146,7 +1222,6 @@ async function submitQCForm(event) {
       `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua foto telah tersimpan.`,
       'success'
     );
-
   } catch (error) {
     console.error('QC submission failed:', error);
 
@@ -1195,5 +1270,5 @@ window.addEventListener('beforeunload', event => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC UPLOAD 1.1.0'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC BATCH UPLOAD 1.2.0'
 );
