@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 1.8.0 — API Transport Diagnostics (keeps v1.7 upload engine)
+ * Version 1.9.0 — PWA + Optional Picking List (Drive concurrency fixed at 8)
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -587,7 +587,7 @@ const PHOTO_UPLOAD_TYPE = {
 // Parallel Drive upload profile v1.6.0. One API request can carry up to 24 photos;
 // backend uploads Drive files in parallel groups while writing Sheets once.
 const QC_BATCH_MAX_FILES = 24;
-const QC_DRIVE_CONCURRENCY_OPTIONS = [4, 6, 8];
+const QC_DRIVE_CONCURRENCY_OPTIONS = [8];
 const QC_DRIVE_CONCURRENCY_DEFAULT = 8;
 const QC_BATCH_TARGET_BYTES = 9 * 1024 * 1024;
 
@@ -724,15 +724,15 @@ function ensureQCDriveConcurrencyControl() {
   QC_DRIVE_CONCURRENCY_OPTIONS.forEach(value => {
     const option = document.createElement('option');
     option.value = String(value);
-    option.textContent = value === 8
-      ? '8 — baseline (default)'
-      : `${value} — benchmark`;
+    option.textContent = '8 — operasional (tetap)';
     select.appendChild(option);
   });
-  select.value = String(QC_DRIVE_CONCURRENCY_DEFAULT);
+  select.value = '8';
+  select.disabled = true;
+  select.setAttribute('aria-label', 'Drive upload concurrency tetap 8');
 
   const hint = document.createElement('small');
-  hint.textContent = 'Benchmark: 4, 6, dan 8; masing-masing 5 transaksi QC terpisah dengan 24 foto yang sama. Ikuti urutan di README dan jangan jalankan tes bersamaan.';
+  hint.textContent = 'Konfigurasi operasional ditetapkan pada concurrency 8 untuk menjaga konsistensi upload.';
   hint.style.cssText = 'flex-basis:100%;color:#666;line-height:1.4';
 
   wrapper.appendChild(label);
@@ -1355,8 +1355,8 @@ async function submitQCForm(event) {
 
   const formValues = getQCFormValues();
 
-  if (!formValues.doNumber || !formValues.pickingList) {
-    alert('DO Number dan Picking List wajib diisi.');
+  if (!formValues.doNumber) {
+    alert('DO Number wajib diisi. Picking List boleh dikosongkan.');
     return;
   }
 
@@ -1686,5 +1686,5 @@ window.addEventListener('beforeunload', event => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC API TRANSPORT DIAGNOSTICS 1.8.0'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - PWA OPTIONAL PICKING LIST 1.9.0'
 );
