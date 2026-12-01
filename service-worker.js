@@ -1,8 +1,8 @@
-/* SANY Inventory PWA service worker v1.0.2 — forced shell refresh */
+/* SANY Inventory PWA service worker v1.0.3 — compact status + logistic icon */
 'use strict';
 
 const CACHE_PREFIX = 'sany-inventory-shell-';
-const CACHE_NAME = CACHE_PREFIX + '1.0.2';
+const CACHE_NAME = CACHE_PREFIX + '1.0.3';
 
 function appUrl(path) {
   return new URL(path, self.registration.scope).toString();
