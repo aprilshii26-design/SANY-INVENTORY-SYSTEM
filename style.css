@@ -418,3 +418,7 @@ footer.sany-footer {
   .sany-menu-copy h3 { font-size: 15px; }
   .sany-menu-copy p { font-size: 12px; }
 }
+
+
+/* Optional field marker */
+.optional-tag { display:inline-block; margin-left:6px; padding:2px 7px; border-radius:999px; background:#e8f5e9; color:#28743a; font-size:10px; font-weight:700; letter-spacing:.03em; vertical-align:middle; }
