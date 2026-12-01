@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 1.7.0 — Balanced Benchmark: Drive Concurrency 4 vs 6 vs 8
+ * Version 1.8.0 — API Transport Diagnostics (keeps v1.7 upload engine)
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -150,22 +150,31 @@ function isTrustedAppsScriptOrigin(origin) {
 const INVENTORY_API_TIMEOUT_MS = 240000;
 
 function callInventoryApi(action, data = {}) {
+  const callStartedAt = performance.now();
+
   return new Promise((resolve, reject) => {
     (async function() {
       let iframe;
       let form;
       let timeoutId;
       let completed = false;
-      // Harus berada pada scope yang sama dengan handleMessage().
       let requestId = null;
+      let submittedAt = null;
+
+      const clientTiming = {
+        tokenMs: null,
+        payloadBuildMs: null,
+        payloadBytes: null,
+        iframeSetupMs: null,
+        formSubmitCallMs: null,
+        submitToMessageMs: null,
+        messageParseMs: 0,
+        totalMs: null
+      };
 
       function cleanup() {
         window.removeEventListener('message', handleMessage);
-
-        if (timeoutId) {
-          window.clearTimeout(timeoutId);
-        }
-
+        if (timeoutId) window.clearTimeout(timeoutId);
         if (form) form.remove();
         if (iframe) iframe.remove();
       }
@@ -173,21 +182,35 @@ function callInventoryApi(action, data = {}) {
       function finish(callback, value) {
         if (completed) return;
         completed = true;
+        clientTiming.totalMs = Math.round(performance.now() - callStartedAt);
         cleanup();
+
+        if (value && typeof value === 'object') {
+          value.__clientTransport = { ...clientTiming };
+        } else if (value instanceof Error) {
+          value.clientTransport = { ...clientTiming };
+        }
         callback(value);
       }
 
       function handleMessage(event) {
         if (!isTrustedAppsScriptOrigin(event.origin)) return;
 
-        let response = event.data;
+        const messageReceivedAt = performance.now();
+        if (submittedAt !== null) {
+          clientTiming.submitToMessageMs = Math.round(messageReceivedAt - submittedAt);
+        }
 
+        let response = event.data;
         if (typeof response === 'string') {
+          const parseStartedAt = performance.now();
           try {
             response = JSON.parse(response);
           } catch (error) {
+            clientTiming.messageParseMs = Math.round(performance.now() - parseStartedAt);
             return;
           }
+          clientTiming.messageParseMs = Math.round(performance.now() - parseStartedAt);
         }
 
         if (!response || typeof response !== 'object') return;
@@ -212,9 +235,11 @@ function callInventoryApi(action, data = {}) {
           throw new Error('Silakan login kembali.');
         }
 
-        // Token selalu berasal dari sesi Firebase yang sedang aktif.
-        const idToken = data.idToken ||
-          await firebase.auth().currentUser.getIdToken();
+        // Ukur pengambilan Firebase ID token secara terpisah.
+        const tokenStartedAt = performance.now();
+        const currentUser = firebase.auth().currentUser;
+        const idToken = data.idToken || await currentUser.getIdToken();
+        clientTiming.tokenMs = Math.round(performance.now() - tokenStartedAt);
 
         if (!idToken) {
           throw new Error('Firebase ID Token tidak tersedia.');
@@ -223,6 +248,19 @@ function callInventoryApi(action, data = {}) {
         requestId = createRequestId();
         const frameName = 'inventory-api-' + requestId;
 
+        // Ukur serialisasi payload besar (termasuk foto Base64).
+        const payloadBuildStartedAt = performance.now();
+        const requestPayload = JSON.stringify({
+          ...data,
+          idToken: idToken,
+          action: action,
+          requestId: requestId
+        });
+        clientTiming.payloadBuildMs = Math.round(performance.now() - payloadBuildStartedAt);
+        clientTiming.payloadBytes = new Blob([requestPayload]).size;
+
+        // Ukur pembuatan iframe/form dan pemasangan listener secara terpisah.
+        const iframeSetupStartedAt = performance.now();
         iframe = document.createElement('iframe');
         iframe.name = frameName;
         iframe.title = 'SANY Inventory API';
@@ -238,16 +276,12 @@ function callInventoryApi(action, data = {}) {
         const input = document.createElement('input');
         input.type = 'hidden';
         input.name = 'payload';
-        input.value = JSON.stringify({
-          ...data,
-          idToken: idToken,
-          action: action,
-          requestId: requestId
-        });
-
+        input.value = requestPayload;
         form.appendChild(input);
+
         window.addEventListener('message', handleMessage);
         document.body.append(iframe, form);
+        clientTiming.iframeSetupMs = Math.round(performance.now() - iframeSetupStartedAt);
 
         timeoutId = window.setTimeout(() => {
           finish(
@@ -258,7 +292,10 @@ function callInventoryApi(action, data = {}) {
           );
         }, INVENTORY_API_TIMEOUT_MS);
 
+        submittedAt = performance.now();
+        const formSubmitStartedAt = performance.now();
         form.submit();
+        clientTiming.formSubmitCallMs = Math.round(performance.now() - formSubmitStartedAt);
 
       } catch (error) {
         finish(reject, error);
@@ -1182,9 +1219,11 @@ async function uploadQCPhotoBatch(items, transaction, driveConcurrency) {
     ? Math.max(0, Math.round((1 - uploadBytes / originalBytes) * 100))
     : 0;
   const serverTimings = response.uploadBatch.timings || null;
-  // Residual includes doPost auth/router + iframe transport and is not a pure network measurement.
-  const apiOutsideEngineMs = serverTimings && Number.isFinite(Number(serverTimings.totalMs))
-    ? Math.max(0, apiRoundTripMs - Number(serverTimings.totalMs))
+  const doPostTimings = response.apiTimings || null;
+  const clientTransport = response.__clientTransport || null;
+  // This residual includes platform routing/redirect/iframe message delivery; it is not pure network time.
+  const platformIframeResidualMs = clientTransport && Number.isFinite(Number(clientTransport.submitToMessageMs)) && doPostTimings && Number.isFinite(Number(doPostTimings.totalMs))
+    ? Math.max(0, Number(clientTransport.submitToMessageMs) - Number(doPostTimings.totalMs))
     : null;
 
   return {
@@ -1192,7 +1231,9 @@ async function uploadQCPhotoBatch(items, transaction, driveConcurrency) {
     metrics: {
       preparationMs,
       apiRoundTripMs,
-      apiOutsideEngineMs,
+      platformIframeResidualMs,
+      clientTransport,
+      doPostTimings,
       originalBytes,
       uploadBytes,
       savingPercent,
@@ -1525,7 +1566,9 @@ async function submitQCForm(event) {
           ? server.driveGroups.map(group => `${group.requestCount}req/${group.successCount ?? 0}ok/${group.failureCount ?? 0}fail build:${group.buildMs ?? 'n/a'} fetch:${group.networkMs}ms`).join(' | ')
           : 'n/a';
         const formatTrace = Object.entries(batchMetrics.formatCounts || {}).map(([format, count]) => `${format}:${count}`).join(', ') || 'n/a';
-        diagnosticLine = `\nPrep ${batchMetrics.preparationMs} ms | API ${batchMetrics.apiRoundTripMs} ms (di luar engine ${batchMetrics.apiOutsideEngineMs ?? 'n/a'} ms) | Server ${server.totalMs ?? 'n/a'} ms [validasi ${server.validationMs ?? 'n/a'}; lock ${server.lockWaitMs ?? 'n/a'}; setup ${server.setupMs ?? 'n/a'}; index ${server.indexReadMs ?? 'n/a'}] | Drive ${server.driveMs ?? 'n/a'} ms (recovery ${server.driveRecoveryMs ?? 'n/a'}; build ${server.driveBuildMs ?? 'n/a'}; fetch ${server.driveNetworkMs ?? 'n/a'}) | Concurrency ${server.requestedDriveConcurrency ?? selectedDriveConcurrency} | Groups [${groupTrace}] | HTTP 403/429: ${server.rateLimitResponseCount ?? 0} | Sheets ${server.sheetWriteMs ?? 'n/a'} ms | ${mb(batchMetrics.originalBytes)} → ${mb(batchMetrics.uploadBytes)} MB (-${batchMetrics.savingPercent}%) | Kompresi/resized ${batchMetrics.compressedCount}/${batch.length}; file kecil ${batchMetrics.compressionSkippedSmall}; format dipertahankan ${batchMetrics.compressionSkippedFormat}; fallback ${batchMetrics.compressionFallbacks} | Format [${formatTrace}] | Cache ${server.cacheHit ? 'HIT' : 'MISS'}`;
+        const ct = batchMetrics.clientTransport || {};
+        const dp = batchMetrics.doPostTimings || {};
+        diagnosticLine = `\nPrep ${batchMetrics.preparationMs} ms | API roundtrip ${batchMetrics.apiRoundTripMs} ms | CLIENT token ${ct.tokenMs ?? 'n/a'}; JSON ${ct.payloadBuildMs ?? 'n/a'} ms/${mb(ct.payloadBytes)} MB; iframe setup ${ct.iframeSetupMs ?? 'n/a'} ms; submit→message ${ct.submitToMessageMs ?? 'n/a'} ms | doPost parse ${dp.parseMs ?? 'n/a'}; auth ${dp.authMs ?? 'n/a'}; router ${dp.routerMs ?? 'n/a'}; total ${dp.totalMs ?? 'n/a'} ms | platform/iframe residual ${batchMetrics.platformIframeResidualMs ?? 'n/a'} ms (bukan network murni) | Engine ${server.totalMs ?? 'n/a'} ms [validasi ${server.validationMs ?? 'n/a'}; lock ${server.lockWaitMs ?? 'n/a'}; setup ${server.setupMs ?? 'n/a'}; index ${server.indexReadMs ?? 'n/a'}] | Drive ${server.driveMs ?? 'n/a'} ms (recovery ${server.driveRecoveryMs ?? 'n/a'}; build ${server.driveBuildMs ?? 'n/a'}; fetch ${server.driveNetworkMs ?? 'n/a'}) | Concurrency ${server.requestedDriveConcurrency ?? selectedDriveConcurrency} | Groups [${groupTrace}] | HTTP 403/429: ${server.rateLimitResponseCount ?? 0} | Sheets ${server.sheetWriteMs ?? 'n/a'} ms | ${mb(batchMetrics.originalBytes)} → ${mb(batchMetrics.uploadBytes)} MB (-${batchMetrics.savingPercent}%) | Kompresi/resized ${batchMetrics.compressedCount}/${batch.length}; file kecil ${batchMetrics.compressionSkippedSmall}; format dipertahankan ${batchMetrics.compressionSkippedFormat}; fallback ${batchMetrics.compressionFallbacks} | Format [${formatTrace}] | Cache ${server.cacheHit ? 'HIT' : 'MISS'}`;
       }
 
       setQCProgress(
@@ -1555,7 +1598,16 @@ async function submitQCForm(event) {
     const totalServerMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.totalMs || 0), 0);
     const totalDriveBuildMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.driveBuildMs || 0), 0);
     const totalDriveNetworkMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.driveNetworkMs || 0), 0);
-    const totalApiOutsideEngineMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.apiOutsideEngineMs || 0), 0);
+    const totalClientTokenMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.clientTransport?.tokenMs || 0), 0);
+    const totalPayloadBuildMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.clientTransport?.payloadBuildMs || 0), 0);
+    const totalIframeSetupMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.clientTransport?.iframeSetupMs || 0), 0);
+    const totalSubmitToMessageMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.clientTransport?.submitToMessageMs || 0), 0);
+    const totalPayloadBytes = qcMetrics.reduce((sum, metric) => sum + Number(metric.clientTransport?.payloadBytes || 0), 0);
+    const totalDoPostParseMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.doPostTimings?.parseMs || 0), 0);
+    const totalDoPostAuthMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.doPostTimings?.authMs || 0), 0);
+    const totalDoPostRouterMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.doPostTimings?.routerMs || 0), 0);
+    const totalDoPostMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.doPostTimings?.totalMs || 0), 0);
+    const totalPlatformIframeResidualMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.platformIframeResidualMs || 0), 0);
     const totalValidationMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.validationMs || 0), 0);
     const totalLockWaitMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.lockWaitMs || 0), 0);
     const totalSetupMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.setupMs || 0), 0);
@@ -1582,7 +1634,7 @@ async function submitQCForm(event) {
 
     clearCompletedQCForm();
     setQCProgress(
-      `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua ${completed} foto telah tersimpan.\n\nUKURAN FOTO: ${toMB(totalOriginalBytes)} → ${toMB(totalUploadBytes)} MB (-${totalSavingPercent}%)\nWAKTU PERSIAPAN: ${totalPrepareMs} ms\nWAKTU API: ${totalApiMs} ms\n  - API di luar engine (auth/router/transport): ${totalApiOutsideEngineMs} ms\nWAKTU SERVER: ${totalServerMs} ms\n  - Validasi: ${totalValidationMs} ms\n  - Lock wait: ${totalLockWaitMs} ms\n  - Setup: ${totalSetupMs} ms\n  - Index read: ${totalIndexReadMs} ms\n  - Drive recovery: ${totalRecoveryMs} ms\n  - Drive build: ${totalDriveBuildMs} ms\n  - Drive fetch: ${totalDriveNetworkMs} ms\n  - Drive total: ${totalDriveMs} ms\n  - Sheets: ${totalSheetMs} ms\nDRIVE CONCURRENCY: ${selectedDriveConcurrency}\nDRIVE GROUPS: [${groupTrace}]\nHTTP 403/429: ${rateLimitResponses}\nBATCH API: ${qcMetrics.length}\nKOMPRESI/RESIZE: ${totalCompressedCount}/${completed}\nDILEWATI KARENA FILE KECIL: ${totalSmallSkipped}\nFORMAT DIPERTAHANKAN: ${totalFormatSkipped}\nFALLBACK KOMPRESI: ${totalCompressionFallbacks}\nFORMAT FOTO: ${finalFormatTrace}\nCACHE: ${cacheHits}/${qcMetrics.length} batch HIT`,
+      `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua ${completed} foto telah tersimpan.\n\nUKURAN FOTO: ${toMB(totalOriginalBytes)} → ${toMB(totalUploadBytes)} MB (-${totalSavingPercent}%)\nWAKTU PERSIAPAN FOTO: ${totalPrepareMs} ms\nWAKTU API ROUNDTRIP: ${totalApiMs} ms\n  - Firebase token: ${totalClientTokenMs} ms\n  - JSON payload build: ${totalPayloadBuildMs} ms\n  - Payload size: ${toMB(totalPayloadBytes)} MB\n  - Iframe/form setup: ${totalIframeSetupMs} ms\n  - Submit→postMessage: ${totalSubmitToMessageMs} ms\nWAKTU doPost: ${totalDoPostMs} ms\n  - Request parse: ${totalDoPostParseMs} ms\n  - Firebase/USER_ACCESS auth: ${totalDoPostAuthMs} ms\n  - Router + engine: ${totalDoPostRouterMs} ms\n  - Platform/iframe residual: ${totalPlatformIframeResidualMs} ms (bukan network murni)\nWAKTU ENGINE: ${totalServerMs} ms\n  - Validasi: ${totalValidationMs} ms\n  - Lock wait: ${totalLockWaitMs} ms\n  - Setup: ${totalSetupMs} ms\n  - Index read: ${totalIndexReadMs} ms\n  - Drive recovery: ${totalRecoveryMs} ms\n  - Drive build: ${totalDriveBuildMs} ms\n  - Drive fetch: ${totalDriveNetworkMs} ms\n  - Drive total: ${totalDriveMs} ms\n  - Sheets: ${totalSheetMs} ms\nDRIVE CONCURRENCY: ${selectedDriveConcurrency}\nDRIVE GROUPS: [${groupTrace}]\nHTTP 403/429: ${rateLimitResponses}\nBATCH API: ${qcMetrics.length}\nKOMPRESI/RESIZE: ${totalCompressedCount}/${completed}\nDILEWATI KARENA FILE KECIL: ${totalSmallSkipped}\nFORMAT DIPERTAHANKAN: ${totalFormatSkipped}\nFALLBACK KOMPRESI: ${totalCompressionFallbacks}\nFORMAT FOTO: ${finalFormatTrace}\nCACHE: ${cacheHits}/${qcMetrics.length} batch HIT`,
       'success'
     );
   } catch (error) {
@@ -1634,5 +1686,5 @@ window.addEventListener('beforeunload', event => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC BALANCED BENCHMARK 1.7.0'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC API TRANSPORT DIAGNOSTICS 1.8.0'
 );
