@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 1.6.0 — Repeat Benchmark: Drive Concurrency 6 vs 8
+ * Version 1.7.0 — Balanced Benchmark: Drive Concurrency 4 vs 6 vs 8
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -550,7 +550,7 @@ const PHOTO_UPLOAD_TYPE = {
 // Parallel Drive upload profile v1.6.0. One API request can carry up to 24 photos;
 // backend uploads Drive files in parallel groups while writing Sheets once.
 const QC_BATCH_MAX_FILES = 24;
-const QC_DRIVE_CONCURRENCY_OPTIONS = [6, 8];
+const QC_DRIVE_CONCURRENCY_OPTIONS = [4, 6, 8];
 const QC_DRIVE_CONCURRENCY_DEFAULT = 8;
 const QC_BATCH_TARGET_BYTES = 9 * 1024 * 1024;
 
@@ -689,13 +689,13 @@ function ensureQCDriveConcurrencyControl() {
     option.value = String(value);
     option.textContent = value === 8
       ? '8 — baseline (default)'
-      : '6 — benchmark';
+      : `${value} — benchmark`;
     select.appendChild(option);
   });
   select.value = String(QC_DRIVE_CONCURRENCY_DEFAULT);
 
   const hint = document.createElement('small');
-  hint.textContent = 'Benchmark: 6 dan 8, masing-masing 3 transaksi QC terpisah dengan 24 foto yang sama. Jangan gunakan ulang QC ID yang sudah sukses.';
+  hint.textContent = 'Benchmark: 4, 6, dan 8; masing-masing 5 transaksi QC terpisah dengan 24 foto yang sama. Ikuti urutan di README dan jangan jalankan tes bersamaan.';
   hint.style.cssText = 'flex-basis:100%;color:#666;line-height:1.4';
 
   wrapper.appendChild(label);
@@ -1181,12 +1181,18 @@ async function uploadQCPhotoBatch(items, transaction, driveConcurrency) {
   const savingPercent = originalBytes > 0
     ? Math.max(0, Math.round((1 - uploadBytes / originalBytes) * 100))
     : 0;
+  const serverTimings = response.uploadBatch.timings || null;
+  // Residual includes doPost auth/router + iframe transport and is not a pure network measurement.
+  const apiOutsideEngineMs = serverTimings && Number.isFinite(Number(serverTimings.totalMs))
+    ? Math.max(0, apiRoundTripMs - Number(serverTimings.totalMs))
+    : null;
 
   return {
     results: response.uploadBatch.results,
     metrics: {
       preparationMs,
       apiRoundTripMs,
+      apiOutsideEngineMs,
       originalBytes,
       uploadBytes,
       savingPercent,
@@ -1200,7 +1206,7 @@ async function uploadQCPhotoBatch(items, transaction, driveConcurrency) {
         counts[label] = (counts[label] || 0) + 1;
         return counts;
       }, {}),
-      server: response.uploadBatch.timings || null
+      server: serverTimings
     }
   };
 }
@@ -1516,10 +1522,10 @@ async function submitQCForm(event) {
         const server = batchMetrics.server || {};
         const mb = value => (Number(value || 0) / (1024 * 1024)).toFixed(2);
         const groupTrace = Array.isArray(server.driveGroups)
-          ? server.driveGroups.map(group => `${group.requestCount}req/${group.networkMs}ms`).join(', ')
+          ? server.driveGroups.map(group => `${group.requestCount}req/${group.successCount ?? 0}ok/${group.failureCount ?? 0}fail build:${group.buildMs ?? 'n/a'} fetch:${group.networkMs}ms`).join(' | ')
           : 'n/a';
         const formatTrace = Object.entries(batchMetrics.formatCounts || {}).map(([format, count]) => `${format}:${count}`).join(', ') || 'n/a';
-        diagnosticLine = `\nPrep ${batchMetrics.preparationMs} ms | API ${batchMetrics.apiRoundTripMs} ms | Server ${server.totalMs ?? 'n/a'} ms | Drive ${server.driveMs ?? 'n/a'} ms (build ${server.driveBuildMs ?? 'n/a'}; fetch ${server.driveNetworkMs ?? 'n/a'}; recovery ${server.driveRecoveryMs ?? 'n/a'}) | Concurrency ${server.requestedDriveConcurrency ?? selectedDriveConcurrency} | Groups [${groupTrace}] | HTTP 403/429: ${server.rateLimitResponseCount ?? 0} | Sheets ${server.sheetWriteMs ?? 'n/a'} ms | ${mb(batchMetrics.originalBytes)} → ${mb(batchMetrics.uploadBytes)} MB (-${batchMetrics.savingPercent}%) | Kompresi/resized ${batchMetrics.compressedCount}/${batch.length}; file kecil ${batchMetrics.compressionSkippedSmall}; format dipertahankan ${batchMetrics.compressionSkippedFormat}; fallback ${batchMetrics.compressionFallbacks} | Format [${formatTrace}] | Cache ${server.cacheHit ? 'HIT' : 'MISS'}`;
+        diagnosticLine = `\nPrep ${batchMetrics.preparationMs} ms | API ${batchMetrics.apiRoundTripMs} ms (di luar engine ${batchMetrics.apiOutsideEngineMs ?? 'n/a'} ms) | Server ${server.totalMs ?? 'n/a'} ms [validasi ${server.validationMs ?? 'n/a'}; lock ${server.lockWaitMs ?? 'n/a'}; setup ${server.setupMs ?? 'n/a'}; index ${server.indexReadMs ?? 'n/a'}] | Drive ${server.driveMs ?? 'n/a'} ms (recovery ${server.driveRecoveryMs ?? 'n/a'}; build ${server.driveBuildMs ?? 'n/a'}; fetch ${server.driveNetworkMs ?? 'n/a'}) | Concurrency ${server.requestedDriveConcurrency ?? selectedDriveConcurrency} | Groups [${groupTrace}] | HTTP 403/429: ${server.rateLimitResponseCount ?? 0} | Sheets ${server.sheetWriteMs ?? 'n/a'} ms | ${mb(batchMetrics.originalBytes)} → ${mb(batchMetrics.uploadBytes)} MB (-${batchMetrics.savingPercent}%) | Kompresi/resized ${batchMetrics.compressedCount}/${batch.length}; file kecil ${batchMetrics.compressionSkippedSmall}; format dipertahankan ${batchMetrics.compressionSkippedFormat}; fallback ${batchMetrics.compressionFallbacks} | Format [${formatTrace}] | Cache ${server.cacheHit ? 'HIT' : 'MISS'}`;
       }
 
       setQCProgress(
@@ -1549,9 +1555,15 @@ async function submitQCForm(event) {
     const totalServerMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.totalMs || 0), 0);
     const totalDriveBuildMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.driveBuildMs || 0), 0);
     const totalDriveNetworkMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.driveNetworkMs || 0), 0);
+    const totalApiOutsideEngineMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.apiOutsideEngineMs || 0), 0);
+    const totalValidationMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.validationMs || 0), 0);
+    const totalLockWaitMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.lockWaitMs || 0), 0);
+    const totalSetupMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.setupMs || 0), 0);
+    const totalIndexReadMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.indexReadMs || 0), 0);
+    const totalRecoveryMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.driveRecoveryMs || 0), 0);
     const groupTrace = qcMetrics.flatMap(metric => Array.isArray(metric.server?.driveGroups) ? metric.server.driveGroups : [])
-      .map(group => `${group.requestCount}req/${group.networkMs}ms`)
-      .join(', ');
+      .map(group => `${group.requestCount}req/${group.successCount ?? 0}ok/${group.failureCount ?? 0}fail build:${group.buildMs ?? 'n/a'} fetch:${group.networkMs}ms`)
+      .join(' | ');
     const rateLimitResponses = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.rateLimitResponseCount || 0), 0);
     const totalSavingPercent = totalOriginalBytes > 0
       ? Math.max(0, Math.round((1 - totalUploadBytes / totalOriginalBytes) * 100))
@@ -1570,7 +1582,7 @@ async function submitQCForm(event) {
 
     clearCompletedQCForm();
     setQCProgress(
-      `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua ${completed} foto telah tersimpan.\n\nUKURAN FOTO: ${toMB(totalOriginalBytes)} → ${toMB(totalUploadBytes)} MB (-${totalSavingPercent}%)\nWAKTU PERSIAPAN: ${totalPrepareMs} ms\nWAKTU API: ${totalApiMs} ms\nWAKTU SERVER: ${totalServerMs} ms\n  - Drive total: ${totalDriveMs} ms\n  - Drive build: ${totalDriveBuildMs} ms\n  - Drive fetch: ${totalDriveNetworkMs} ms\n  - Sheets: ${totalSheetMs} ms\nDRIVE CONCURRENCY: ${selectedDriveConcurrency}\nDRIVE GROUPS: [${groupTrace}]\nHTTP 403/429: ${rateLimitResponses}\nBATCH API: ${qcMetrics.length}\nKOMPRESI/RESIZE: ${totalCompressedCount}/${completed}\nDILEWATI KARENA FILE KECIL: ${totalSmallSkipped}\nFORMAT DIPERTAHANKAN: ${totalFormatSkipped}\nFALLBACK KOMPRESI: ${totalCompressionFallbacks}\nFORMAT FOTO: ${finalFormatTrace}\nCACHE: ${cacheHits}/${qcMetrics.length} batch HIT`,
+      `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua ${completed} foto telah tersimpan.\n\nUKURAN FOTO: ${toMB(totalOriginalBytes)} → ${toMB(totalUploadBytes)} MB (-${totalSavingPercent}%)\nWAKTU PERSIAPAN: ${totalPrepareMs} ms\nWAKTU API: ${totalApiMs} ms\n  - API di luar engine (auth/router/transport): ${totalApiOutsideEngineMs} ms\nWAKTU SERVER: ${totalServerMs} ms\n  - Validasi: ${totalValidationMs} ms\n  - Lock wait: ${totalLockWaitMs} ms\n  - Setup: ${totalSetupMs} ms\n  - Index read: ${totalIndexReadMs} ms\n  - Drive recovery: ${totalRecoveryMs} ms\n  - Drive build: ${totalDriveBuildMs} ms\n  - Drive fetch: ${totalDriveNetworkMs} ms\n  - Drive total: ${totalDriveMs} ms\n  - Sheets: ${totalSheetMs} ms\nDRIVE CONCURRENCY: ${selectedDriveConcurrency}\nDRIVE GROUPS: [${groupTrace}]\nHTTP 403/429: ${rateLimitResponses}\nBATCH API: ${qcMetrics.length}\nKOMPRESI/RESIZE: ${totalCompressedCount}/${completed}\nDILEWATI KARENA FILE KECIL: ${totalSmallSkipped}\nFORMAT DIPERTAHANKAN: ${totalFormatSkipped}\nFALLBACK KOMPRESI: ${totalCompressionFallbacks}\nFORMAT FOTO: ${finalFormatTrace}\nCACHE: ${cacheHits}/${qcMetrics.length} batch HIT`,
       'success'
     );
   } catch (error) {
@@ -1622,5 +1634,5 @@ window.addEventListener('beforeunload', event => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC REPEAT BENCHMARK 1.6.0'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC BALANCED BENCHMARK 1.7.0'
 );
