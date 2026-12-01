@@ -1,38 +1,32 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="id">
 <head>
-  <meta charset="utf-8">
+  <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#c8102e">
+  <meta name="theme-color" content="#D71920">
   <meta name="description" content="SANY Inventory System — Inventory Administration & QC Documentation">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="SANY Inventory">
   <title>SANY INVENTORY SYSTEM</title>
   <link rel="manifest" href="manifest.json">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header class="app-header">
-    <div class="header-inner">
-      <div class="brand-logo-wrap" aria-label="SANY">
-        <div class="brand-mark-crop">
-          <img
-            class="brand-logo"
-            src="https://upload.wikimedia.org/wikipedia/commons/4/44/SANY_Group_logo.svg"
-            alt="SANY emblem"
-            width="355"
-            height="94"
-          >
-        </div>
-        <span class="brand-wordmark">SANY</span>
-      </div>
-      <div class="brand-divider" aria-hidden="true"></div>
-      <div class="brand-copy">
-        <h1>SANY INVENTORY SYSTEM</h1>
-        <p>INVENTORY ADMINISTRATION &amp; QC DOCUMENTATION</p>
-      </div>
+  <!-- Header memakai aset dan proporsi resmi dari SANY Logistic System -->
+  <header class="sany-brand-header">
+    <div class="sany-brand-mark" aria-label="SANY">
+      <img src="sany-logo-white.png" alt="SANY Logo">
+    </div>
+    <div class="sany-brand-divider" aria-hidden="true"></div>
+    <div class="sany-brand-copy">
+      <h1>SANY INVENTORY SYSTEM</h1>
+      <p>INVENTORY ADMINISTRATION &amp; QC DOCUMENTATION</p>
     </div>
   </header>
 
-  <main class="page-shell">
+  <main class="container">
     <section class="account-row" aria-label="Informasi akun">
       <div id="account-label" class="account-label">BELUM LOGIN</div>
       <button id="logout-btn" class="button button-outline" type="button" hidden>LOGOUT</button>
@@ -40,9 +34,8 @@
 
     <section id="login-view" class="view">
       <div class="login-card">
-        <p class="eyebrow">SECURE ACCESS</p>
-        <h2>Login SANY Inventory</h2>
-        <p class="muted">Gunakan akun Google yang sudah terdaftar dan berstatus ACTIVE di USER_ACCESS.</p>
+        <h2>SANY INVENTORY SYSTEM</h2>
+        <p>Login menggunakan akun Google yang sudah terdaftar dan berstatus ACTIVE di USER_ACCESS.</p>
         <button id="google-login-btn" class="button button-primary google-login" type="button">
           <span class="google-mark" aria-hidden="true">G</span>
           LOGIN DENGAN GOOGLE
@@ -52,36 +45,39 @@
     </section>
 
     <section id="dashboard-view" class="view" hidden>
-      <div class="welcome-block">
-        <p class="eyebrow">INVENTORY WORKSPACE</p>
+      <div class="welcome">
         <h2>Selamat Datang</h2>
-        <p class="muted">Sistem administrasi Inventory SANY.</p>
+        <p>Sistem administrasi Inventory SANY.</p>
       </div>
-      <div class="menu-list">
-        <button class="menu-card" type="button" data-open="qc-view">
-          <span class="menu-icon" aria-hidden="true">
-            <svg viewBox="0 0 64 64" role="presentation" focusable="false">
-              <path d="M22 10h20a4 4 0 0 1 4 4v4h5a4 4 0 0 1 4 4v32a4 4 0 0 1-4 4H13a4 4 0 0 1-4-4V22a4 4 0 0 1 4-4h5v-4a4 4 0 0 1 4-4Z" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round"/>
-              <path d="M23 10v9h18v-9M20 32l5 5 10-11M20 47l5 5 10-11" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-              <path d="M44 40h11a3 3 0 0 1 3 3v12H41V43a3 3 0 0 1 3-3Z" fill="currentColor" opacity=".16" stroke="currentColor" stroke-width="3"/>
+
+      <section class="menu sany-menu" aria-label="Menu Inventory">
+        <button class="item sany-menu-item" type="button" data-open="qc-view">
+          <span class="sany-menu-icon" aria-hidden="true">
+            <svg viewBox="0 0 64 64" role="img" aria-hidden="true">
+              <path d="M22 9h20a4 4 0 0 1 4 4v43H14V13a4 4 0 0 1 4-4h4"></path>
+              <path d="M24 7h16v8H24z"></path>
+              <path d="m21 28 4 4 8-9M21 42l4 4 8-9"></path>
+              <path d="M39 28h7M39 42h7"></path>
+              <path d="M41 43h17v14H41z"></path>
+              <circle cx="49.5" cy="50" r="3"></circle>
             </svg>
           </span>
-          <span class="menu-copy">
-            <strong>01. QC Documentation</strong>
-            <small>Input DO, Picking List, dan dokumentasi foto QC.</small>
+          <span class="sany-menu-copy">
+            <h3>01. QC Documentation</h3>
+            <p>Input DO, Picking List, dan dokumentasi foto QC.</p>
           </span>
-          <span class="chevron" aria-hidden="true">›</span>
+          <span class="sany-menu-arrow" aria-hidden="true">›</span>
         </button>
-      </div>
+      </section>
     </section>
 
     <section id="qc-view" class="view" hidden>
-      <div class="form-card">
+      <section class="form-scan inventory-qc-card">
         <button class="back-button" type="button" data-open="dashboard-view">← Kembali</button>
-        <div class="welcome-block compact">
-          <p class="eyebrow">INVENTORY / QC</p>
+
+        <div class="welcome compact">
           <h2>QC Documentation</h2>
-          <p class="muted">Input data QC Inventory (DO, Picking List, dan dokumentasi).</p>
+          <p>Input data QC Inventory (DO, Picking List, dan dokumentasi).</p>
         </div>
 
         <form id="qc-form">
@@ -90,6 +86,7 @@
             <input id="do-number" name="doNumber" autocomplete="off" required placeholder="Scan atau input DO Number">
             <p class="field-help">Gunakan laser PDA untuk scan barcode atau input manual.</p>
           </div>
+
           <div class="field-group">
             <label class="field-label" for="picking-list">Picking List Number <span>*</span></label>
             <input id="picking-list" name="pickingList" autocomplete="off" required placeholder="Scan atau input Picking List Number">
@@ -99,7 +96,7 @@
           <div class="section-divider"></div>
           <div class="documentation-heading">
             <h3>Dokumentasi QC</h3>
-            <p class="muted">Ambil foto menggunakan kamera HP/PDA atau upload file dari perangkat.</p>
+            <p>Ambil foto menggunakan kamera HP/PDA atau upload file dari perangkat.</p>
           </div>
 
           <section class="photo-section">
@@ -136,18 +133,19 @@
             <label class="field-label" for="remarks">Remarks</label>
             <textarea id="remarks" name="remarks" rows="3" placeholder="Keterangan tambahan (opsional)"></textarea>
           </div>
+
           <div class="notice">QC Transaction ID akan dibuat otomatis oleh backend. DO duplikat diperbolehkan.</div>
           <button class="button button-primary submit-button" type="submit">SIMPAN TRANSAKSI</button>
-          <p id="form-status" class="implementation-note" role="status">Siap untuk dokumentasi QC.</p>
+          <p id="form-status" class="implementation-note" role="status">Siap menyimpan dokumentasi QC.</p>
         </form>
-      </div>
+      </section>
     </section>
-
-    <footer class="app-footer">
-      <div>PT SANY HEAVY INDUSTRY INDONESIA</div>
-      <div class="developer-credit"><span>&lt;/&gt;</span> Developed by <strong>April Fadillah</strong></div>
-    </footer>
   </main>
+
+  <footer class="sany-footer">
+    <div>PT SANY HEAVY INDUSTRY INDONESIA</div>
+    <div class="sany-developer"><span aria-hidden="true">&lt;/&gt;</span> Developed by <strong>April Fadillah</strong></div>
+  </footer>
 
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
