@@ -1,8 +1,8 @@
-/* SANY Inventory PWA service worker v1.0.0 */
+/* SANY Inventory PWA service worker v1.0.1 */
 'use strict';
 
 const CACHE_PREFIX = 'sany-inventory-shell-';
-const CACHE_NAME = CACHE_PREFIX + '1.0.0';
+const CACHE_NAME = CACHE_PREFIX + '1.0.1';
 
 function appUrl(path) {
   return new URL(path, self.registration.scope).toString();
