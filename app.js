@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 1.9.4 — Compact QC Status + Logistic-identical PWA Icon
+ * Version 1.9.5 — Fix QC diagnostics format trace
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -1450,7 +1450,7 @@ async function submitQCForm(event) {
       );
       clearCompletedQCForm();
       setQCProgress(
-        `Dokumentasi QC berhasil disimpan.\nID Transaksi: ${completedQCId} · ${totalUploaded} foto`,
+        `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua foto telah tersimpan.`,
         'success'
       );
       return;
@@ -1607,7 +1607,7 @@ async function submitQCForm(event) {
         skippedSmall: totalSmallSkipped,
         skippedFormat: totalFormatSkipped,
         fallbacks: totalCompressionFallbacks,
-        formats: totalFormatTrace
+        formats: finalFormatTrace
       },
       client: {
         preparationMs: totalPrepareMs,
@@ -1704,5 +1704,5 @@ window.addEventListener('beforeunload', event => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - PWA OPTIONAL PICKING LIST 1.9.3'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - PWA OPTIONAL PICKING LIST 1.9.5'
 );
