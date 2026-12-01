@@ -547,13 +547,17 @@ const PHOTO_UPLOAD_TYPE = {
   part: 'PART'
 };
 
-// Faster batch profile v1.2.1.
-// Match server capacity (5 photos) and reduce request round-trips.
-// 9 MiB raw target stays below the server's 18 MiB Base64-character cap
-// for normal mixed batches. A single large photo is still sent alone.
+// Adaptive compression + cached batch profile v1.3.0.
+// Match server capacity (5 photos). Original-size grouping keeps each request
+// below the server's Base64 cap; prepared image copies may be smaller.
 // Batches remain sequential because the backend uses ScriptLock for safe writes.
 const QC_BATCH_MAX_FILES = 5;
 const QC_BATCH_TARGET_BYTES = 9 * 1024 * 1024;
+
+// Adaptive compression profile. Original files remain untouched in browser state.
+const QC_IMAGE_MAX_EDGE = 2048;
+const QC_IMAGE_JPEG_QUALITY = 0.86;
+const QC_IMAGE_COMPRESS_THRESHOLD = 450 * 1024;
 
 // Photo ID stabil selama sesi halaman ini. Jika request timeout,
 // retry akan menggunakan Photo ID yang sama (idempotent di backend).
@@ -848,45 +852,225 @@ document.querySelectorAll('[data-upload]').forEach(button => {
 // 18. FILE READER + PHOTO UPLOAD
 // ==========================================
 
-function fileToDataUrl(file) {
+function fileToDataUrl(fileOrBlob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
 
     reader.onload = () => {
       if (typeof reader.result !== 'string' || !reader.result.includes(',')) {
-        reject(new Error(`Gagal membaca file ${file.name}.`));
+        reject(new Error('Gagal membaca data foto.'));
         return;
       }
       resolve(reader.result);
     };
 
-    reader.onerror = () => {
-      reject(new Error(`Tidak dapat membaca file ${file.name}.`));
-    };
-
-    reader.onabort = () => {
-      reject(new Error(`Pembacaan file ${file.name} dibatalkan.`));
-    };
-
-    reader.readAsDataURL(file);
+    reader.onerror = () => reject(new Error('Tidak dapat membaca data foto.'));
+    reader.onabort = () => reject(new Error('Pembacaan foto dibatalkan.'));
+    reader.readAsDataURL(fileOrBlob);
   });
 }
 
-async function uploadQCPhotoBatch(items, transaction) {
-  const preparedPhotos = await Promise.all(items.map(async item => {
-    const file = item.file;
-    if (!SUPPORTED_PHOTO_MIME.test(file.type || '')) {
-      throw new Error(`Format file ${file.name} tidak didukung.`);
+function replaceImageExtension(fileName, mimeType) {
+  const extensionByMime = {
+    'image/jpeg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+    'image/heic': 'heic',
+    'image/heif': 'heif'
+  };
+  const extension = extensionByMime[mimeType] || 'jpg';
+  const baseName = String(fileName || 'qc-photo').replace(/\.[^.]+$/, '');
+  return `${baseName}.${extension}`;
+}
+
+function loadQCImage(file) {
+  // createImageBitmap is generally faster and respects EXIF orientation in modern browsers.
+  if (typeof createImageBitmap === 'function') {
+    return createImageBitmap(file, { imageOrientation: 'from-image' })
+      .then(bitmap => ({
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        cleanup: () => bitmap.close && bitmap.close()
+      }));
+  }
+
+  // Fallback for browsers without createImageBitmap.
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = () => resolve({
+      source: image,
+      width: image.naturalWidth,
+      height: image.naturalHeight,
+      cleanup: () => URL.revokeObjectURL(objectUrl)
+    });
+    image.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Browser tidak dapat membaca format foto ini.'));
+    };
+    image.src = objectUrl;
+  });
+}
+
+function canvasToBlob(canvas, mimeType, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(blob => {
+      if (!blob) {
+        reject(new Error('Browser gagal menyiapkan foto untuk upload.'));
+        return;
+      }
+      resolve(blob);
+    }, mimeType, quality);
+  });
+}
+
+async function prepareQCPhoto(item) {
+  const file = item.file;
+  const originalBytes = Number(file.size || 0);
+  const originalMime = String(file.type || '').toLowerCase();
+  const photoId = getPhotoId(file);
+
+  if (!SUPPORTED_PHOTO_MIME.test(originalMime)) {
+    throw new Error(`Format file ${file.name} tidak didukung.`);
+  }
+
+  // HEIC/HEIF decoding is not consistently supported by browsers. Keep originals.
+  const browserCanvasFormats = ['image/jpeg', 'image/png', 'image/webp'];
+  const canCanvasEncode = browserCanvasFormats.includes(originalMime);
+
+  if (!canCanvasEncode || originalBytes < QC_IMAGE_COMPRESS_THRESHOLD) {
+    return {
+      photoId,
+      photoType: PHOTO_UPLOAD_TYPE[item.kind],
+      fileName: file.name || `${photoId}.jpg`,
+      mimeType: originalMime,
+      base64: await fileToDataUrl(file),
+      originalBytes,
+      uploadBytes: originalBytes,
+      compressed: false
+    };
+  }
+
+  let decoded;
+  try {
+    decoded = await loadQCImage(file);
+  } catch (error) {
+    // Fall back to the original rather than making an otherwise valid QC photo unusable.
+    return {
+      photoId,
+      photoType: PHOTO_UPLOAD_TYPE[item.kind],
+      fileName: file.name || `${photoId}.jpg`,
+      mimeType: originalMime,
+      base64: await fileToDataUrl(file),
+      originalBytes,
+      uploadBytes: originalBytes,
+      compressed: false,
+      compressionNote: 'original-fallback'
+    };
+  }
+
+  try {
+    const largestEdge = Math.max(decoded.width, decoded.height);
+    const scale = Math.min(1, QC_IMAGE_MAX_EDGE / largestEdge);
+    const width = Math.max(1, Math.round(decoded.width * scale));
+    const height = Math.max(1, Math.round(decoded.height * scale));
+    const resized = scale < 1;
+
+    // Preserve full-resolution PNGs when no resize is needed; PNG is lossless
+    // and a canvas re-encode often gives little benefit for document images.
+    if (!resized && originalMime === 'image/png') {
+      return {
+        photoId,
+        photoType: PHOTO_UPLOAD_TYPE[item.kind],
+        fileName: file.name || `${photoId}.png`,
+        mimeType: originalMime,
+        base64: await fileToDataUrl(file),
+        originalBytes,
+        uploadBytes: originalBytes,
+        compressed: false
+      };
     }
 
+    // Small images that are already within the resolution limit need no canvas pass.
+    if (!resized && originalBytes < 900 * 1024) {
+      return {
+        photoId,
+        photoType: PHOTO_UPLOAD_TYPE[item.kind],
+        fileName: file.name || `${photoId}.jpg`,
+        mimeType: originalMime,
+        base64: await fileToDataUrl(file),
+        originalBytes,
+        uploadBytes: originalBytes,
+        compressed: false
+      };
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d', { alpha: originalMime !== 'image/jpeg' });
+    if (!context) throw new Error('Canvas tidak tersedia di browser.');
+
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = 'high';
+
+    // Preserve transparency for PNG and WEBP; JPEG sources are already opaque.
+    if (originalMime === 'image/jpeg') {
+      context.fillStyle = '#ffffff';
+      context.fillRect(0, 0, width, height);
+    }
+    context.drawImage(decoded.source, 0, 0, width, height);
+
+    const quality = originalBytes >= 4 * 1024 * 1024
+      ? Math.min(QC_IMAGE_JPEG_QUALITY, 0.83)
+      : QC_IMAGE_JPEG_QUALITY;
+    const outputBlob = await canvasToBlob(
+      canvas,
+      originalMime,
+      originalMime === 'image/png' ? undefined : quality
+    );
+
+    // Keep the source file when encoding does not give a meaningful size reduction.
+    const meaningfulSaving = outputBlob.size < originalBytes * 0.97;
+    if (!resized && !meaningfulSaving) {
+      return {
+        photoId,
+        photoType: PHOTO_UPLOAD_TYPE[item.kind],
+        fileName: file.name || `${photoId}.jpg`,
+        mimeType: originalMime,
+        base64: await fileToDataUrl(file),
+        originalBytes,
+        uploadBytes: originalBytes,
+        compressed: false
+      };
+    }
+
+    const outputMime = outputBlob.type || originalMime;
     return {
-      photoId: getPhotoId(file),
+      photoId,
       photoType: PHOTO_UPLOAD_TYPE[item.kind],
-      fileName: file.name || `${getPhotoId(file)}.jpg`,
-      mimeType: file.type,
-      base64: await fileToDataUrl(file)
+      fileName: replaceImageExtension(file.name || `${photoId}.jpg`, outputMime),
+      mimeType: outputMime,
+      base64: await fileToDataUrl(outputBlob),
+      originalBytes,
+      uploadBytes: outputBlob.size,
+      compressed: outputBlob.size < originalBytes,
+      resized
     };
-  }));
+  } finally {
+    decoded.cleanup();
+  }
+}
+
+async function uploadQCPhotoBatch(items, transaction) {
+  const preparationStartedAt = performance.now();
+  const preparedPhotos = await Promise.all(items.map(prepareQCPhoto));
+  const preparationMs = Math.round(performance.now() - preparationStartedAt);
+
+  const originalBytes = preparedPhotos.reduce((sum, photo) => sum + photo.originalBytes, 0);
+  const uploadBytes = preparedPhotos.reduce((sum, photo) => sum + photo.uploadBytes, 0);
+  const apiStartedAt = performance.now();
 
   const response = await callInventoryApi('UPLOAD_QC_BATCH', {
     qcTransactionId: transaction.qcTransactionId,
@@ -894,14 +1078,37 @@ async function uploadQCPhotoBatch(items, transaction) {
     doNumber: transaction.doNumber,
     pickingList: transaction.pickingList,
     remarks: transaction.remarks || '',
-    photos: preparedPhotos
+    photos: preparedPhotos.map(photo => ({
+      photoId: photo.photoId,
+      photoType: photo.photoType,
+      fileName: photo.fileName,
+      mimeType: photo.mimeType,
+      base64: photo.base64
+    }))
   });
+
+  const apiRoundTripMs = Math.round(performance.now() - apiStartedAt);
 
   if (!response.uploadBatch || !Array.isArray(response.uploadBatch.results)) {
     throw new Error('Respons UPLOAD_QC_BATCH tidak memiliki daftar hasil foto.');
   }
 
-  return response.uploadBatch.results;
+  const savingPercent = originalBytes > 0
+    ? Math.max(0, Math.round((1 - uploadBytes / originalBytes) * 100))
+    : 0;
+
+  return {
+    results: response.uploadBatch.results,
+    metrics: {
+      preparationMs,
+      apiRoundTripMs,
+      originalBytes,
+      uploadBytes,
+      savingPercent,
+      compressedCount: preparedPhotos.filter(photo => photo.compressed || photo.resized).length,
+      server: response.uploadBatch.timings || null
+    }
+  };
 }
 
 function createQCPhotoBatches(items) {
@@ -1036,7 +1243,7 @@ async function submitQCForm(event) {
 
   if (tooLargeFiles.length) {
     alert(
-      `Ada ${tooLargeFiles.length} foto berukuran lebih dari 12 MB. Foto tersebut perlu diperkecil terlebih dahulu agar pengiriman ke Apps Script stabil. Foto tidak dikompres otomatis oleh sistem.`
+      `Ada ${tooLargeFiles.length} foto berukuran lebih dari 12 MB. Batas ini tetap diterapkan untuk menjaga proses decoding dan upload stabil. Foto JPEG/WEBP/PNG yang memenuhi syarat akan dioptimalkan otomatis sebelum dikirim.`
     );
     return;
   }
@@ -1148,6 +1355,7 @@ async function submitQCForm(event) {
 
     const batches = createQCPhotoBatches(pendingPhotos);
     let processedBeforeBatch = 0;
+    const qcMetrics = [];
 
     for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
       const batch = batches[batchIndex];
@@ -1155,15 +1363,20 @@ async function submitQCForm(event) {
       const batchEnd = processedBeforeBatch + batch.length;
 
       setQCProgress(
-        `QC ${pendingQCTransaction.qcTransactionId}\nBatch ${batchIndex + 1}/${batches.length}\nMenyiapkan foto ${batchStart}-${batchEnd} dari ${total}...`,
+        `QC ${pendingQCTransaction.qcTransactionId}\nBatch ${batchIndex + 1}/${batches.length}\nMenyiapkan dan mengoptimalkan foto ${batchStart}-${batchEnd} dari ${total}...`,
         'info'
       );
 
+      let batchMetrics = null;
       try {
-        const results = await uploadQCPhotoBatch(
+        const batchResponse = await uploadQCPhotoBatch(
           batch,
           pendingQCTransaction
         );
+        const results = batchResponse.results;
+        batchMetrics = batchResponse.metrics;
+        qcMetrics.push(batchMetrics);
+
         const resultById = new Map(
           results.map(result => [String(result.photoId), result])
         );
@@ -1197,8 +1410,15 @@ async function submitQCForm(event) {
       }
 
       processedBeforeBatch += batch.length;
+      let diagnosticLine = '';
+      if (batchMetrics) {
+        const server = batchMetrics.server || {};
+        const mb = value => (Number(value || 0) / (1024 * 1024)).toFixed(2);
+        diagnosticLine = `\nPrep ${batchMetrics.preparationMs} ms | API ${batchMetrics.apiRoundTripMs} ms | Server ${server.totalMs ?? 'n/a'} ms | Drive ${server.driveMs ?? 'n/a'} ms | Sheets ${server.sheetWriteMs ?? 'n/a'} ms | ${mb(batchMetrics.originalBytes)} → ${mb(batchMetrics.uploadBytes)} MB (-${batchMetrics.savingPercent}%) | Cache ${server.cacheHit ? 'HIT' : 'MISS'}`;
+      }
+
       setQCProgress(
-        `QC ${pendingQCTransaction.qcTransactionId}\nBatch ${batchIndex + 1}/${batches.length} selesai\nBerhasil: ${uploadedPhotoIds.size}\nGagal/perlu retry: ${failed}\nSisa antrean: ${Math.max(0, total - completed - failed)}`,
+        `QC ${pendingQCTransaction.qcTransactionId}\nBatch ${batchIndex + 1}/${batches.length} selesai\nBerhasil: ${uploadedPhotoIds.size}\nGagal/perlu retry: ${failed}\nSisa antrean: ${Math.max(0, total - completed - failed)}${diagnosticLine}`,
         failed > 0 ? 'error' : 'info'
       );
     }
@@ -1215,14 +1435,22 @@ async function submitQCForm(event) {
     }
 
     const completedQCId = pendingQCTransaction.qcTransactionId;
-    setQCProgress(
-      `Semua ${uploadedPhotoIds.size} foto berhasil diunggah. QC Transaction ${completedQCId} tersimpan di Google Drive dan QC_DOCUMENTATION.`,
-      'success'
-    );
+    const totalOriginalBytes = qcMetrics.reduce((sum, metric) => sum + metric.originalBytes, 0);
+    const totalUploadBytes = qcMetrics.reduce((sum, metric) => sum + metric.uploadBytes, 0);
+    const totalPrepareMs = qcMetrics.reduce((sum, metric) => sum + metric.preparationMs, 0);
+    const totalApiMs = qcMetrics.reduce((sum, metric) => sum + metric.apiRoundTripMs, 0);
+    const totalDriveMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.driveMs || 0), 0);
+    const totalSheetMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.sheetWriteMs || 0), 0);
+    const totalServerMs = qcMetrics.reduce((sum, metric) => sum + Number(metric.server?.totalMs || 0), 0);
+    const totalSavingPercent = totalOriginalBytes > 0
+      ? Math.max(0, Math.round((1 - totalUploadBytes / totalOriginalBytes) * 100))
+      : 0;
+    const toMB = value => (value / (1024 * 1024)).toFixed(2);
+    const cacheHits = qcMetrics.filter(metric => metric.server?.cacheHit).length;
 
     clearCompletedQCForm();
     setQCProgress(
-      `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua foto telah tersimpan.`,
+      `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua ${completed} foto telah tersimpan.\n\nUKURAN FOTO: ${toMB(totalOriginalBytes)} → ${toMB(totalUploadBytes)} MB (-${totalSavingPercent}%)\nWAKTU PERSIAPAN: ${totalPrepareMs} ms\nWAKTU API: ${totalApiMs} ms\nWAKTU SERVER: ${totalServerMs} ms\n  - Drive: ${totalDriveMs} ms\n  - Sheets: ${totalSheetMs} ms\nCACHE: ${cacheHits}/${qcMetrics.length} batch HIT`,
       'success'
     );
   } catch (error) {
@@ -1273,5 +1501,5 @@ window.addEventListener('beforeunload', event => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC BATCH UPLOAD 1.2.1 FASTER'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC ADAPTIVE SPEED 1.3.0'
 );
