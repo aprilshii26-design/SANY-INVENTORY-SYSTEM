@@ -6,8 +6,10 @@
     window.addEventListener('load', async () => {
       try {
         const registration = await navigator.serviceWorker.register('./service-worker.js', {
-          scope: './'
+          scope: './',
+          updateViaCache: 'none'
         });
+        try { await registration.update(); } catch (updateError) { /* current worker remains active */ }
         console.info('SANY Inventory PWA service worker registered:', registration.scope);
       } catch (error) {
         console.error('SANY Inventory PWA registration failed:', error);
