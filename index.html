@@ -65,7 +65,7 @@
           </span>
           <span class="sany-menu-copy">
             <h3>01. QC Documentation</h3>
-            <p>Input DO, Picking List, dan dokumentasi foto QC.</p>
+            <p>Input DO dan dokumentasi foto QC.</p>
           </span>
           <span class="sany-menu-arrow" aria-hidden="true">›</span>
         </button>
@@ -78,7 +78,7 @@
 
         <div class="welcome compact">
           <h2>QC Documentation</h2>
-          <p>Input data QC Inventory (DO, Picking List, dan dokumentasi).</p>
+          <p>Input DO Number dan dokumentasi foto QC. Picking List Number bersifat opsional.</p>
         </div>
 
         <form id="qc-form">
@@ -89,9 +89,9 @@
           </div>
 
           <div class="field-group">
-            <label class="field-label" for="picking-list">Picking List Number <span>*</span></label>
-            <input id="picking-list" name="pickingList" autocomplete="off" required placeholder="Scan atau input Picking List Number">
-            <p class="field-help">Gunakan laser PDA untuk scan barcode atau input manual.</p>
+            <label class="field-label" for="picking-list">Picking List Number <span class="optional-tag">OPSIONAL</span></label>
+            <input id="picking-list" name="pickingList" autocomplete="off" placeholder="Scan atau input Picking List Number (opsional)" aria-describedby="picking-list-help">
+            <p class="field-help" id="picking-list-help">Boleh dikosongkan jika nomor Picking List belum tersedia.</p>
           </div>
 
           <div class="section-divider"></div>
