@@ -547,10 +547,13 @@ const PHOTO_UPLOAD_TYPE = {
   part: 'PART'
 };
 
-// Empat foto per request sebagai titik awal yang aman.
-// Batch berikutnya tetap dikirim berurutan agar tidak berebut ScriptLock.
-const QC_BATCH_MAX_FILES = 4;
-const QC_BATCH_TARGET_BYTES = 6 * 1024 * 1024;
+// Faster batch profile v1.2.1.
+// Match server capacity (5 photos) and reduce request round-trips.
+// 9 MiB raw target stays below the server's 18 MiB Base64-character cap
+// for normal mixed batches. A single large photo is still sent alone.
+// Batches remain sequential because the backend uses ScriptLock for safe writes.
+const QC_BATCH_MAX_FILES = 5;
+const QC_BATCH_TARGET_BYTES = 9 * 1024 * 1024;
 
 // Photo ID stabil selama sesi halaman ini. Jika request timeout,
 // retry akan menggunakan Photo ID yang sama (idempotent di backend).
@@ -1270,5 +1273,5 @@ window.addEventListener('beforeunload', event => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC BATCH UPLOAD 1.2.0'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC BATCH UPLOAD 1.2.1 FASTER'
 );
