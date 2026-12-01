@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 1.9.0 — PWA + Optional Picking List (Drive concurrency fixed at 8)
+ * Version 1.9.2 — Optional Picking List + Hidden Fixed Concurrency 8
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -587,7 +587,6 @@ const PHOTO_UPLOAD_TYPE = {
 // Parallel Drive upload profile v1.6.0. One API request can carry up to 24 photos;
 // backend uploads Drive files in parallel groups while writing Sheets once.
 const QC_BATCH_MAX_FILES = 24;
-const QC_DRIVE_CONCURRENCY_OPTIONS = [8];
 const QC_DRIVE_CONCURRENCY_DEFAULT = 8;
 const QC_BATCH_TARGET_BYTES = 9 * 1024 * 1024;
 
@@ -683,77 +682,9 @@ function ensureQCProgressElement() {
   return qcProgressElement;
 }
 
-function ensureQCDriveConcurrencyControl() {
-  if (!qcForm) return null;
-
-  let wrapper = document.getElementById('qc-drive-concurrency-control');
-  if (wrapper && wrapper.isConnected) return wrapper;
-
-  wrapper = document.createElement('div');
-  wrapper.id = 'qc-drive-concurrency-control';
-  wrapper.style.cssText = [
-    'display:flex',
-    'flex-wrap:wrap',
-    'align-items:center',
-    'gap:8px 12px',
-    'margin:12px 0',
-    'padding:10px 12px',
-    'border:1px solid #d7dce2',
-    'border-radius:10px',
-    'background:#f7f8fa',
-    'font-size:13px'
-  ].join(';');
-
-  const label = document.createElement('label');
-  label.htmlFor = 'qc-drive-concurrency';
-  label.textContent = 'Drive upload concurrency';
-  label.style.cssText = 'font-weight:600;color:#333';
-
-  const select = document.createElement('select');
-  select.id = 'qc-drive-concurrency';
-  select.name = 'qcDriveConcurrency';
-  select.style.cssText = [
-    'min-width:150px',
-    'padding:7px 9px',
-    'border:1px solid #c7cbd1',
-    'border-radius:7px',
-    'background:#fff',
-    'color:#222'
-  ].join(';');
-
-  QC_DRIVE_CONCURRENCY_OPTIONS.forEach(value => {
-    const option = document.createElement('option');
-    option.value = String(value);
-    option.textContent = '8 — operasional (tetap)';
-    select.appendChild(option);
-  });
-  select.value = '8';
-  select.disabled = true;
-  select.setAttribute('aria-label', 'Drive upload concurrency tetap 8');
-
-  const hint = document.createElement('small');
-  hint.textContent = 'Konfigurasi operasional ditetapkan pada concurrency 8 untuk menjaga konsistensi upload.';
-  hint.style.cssText = 'flex-basis:100%;color:#666;line-height:1.4';
-
-  wrapper.appendChild(label);
-  wrapper.appendChild(select);
-  wrapper.appendChild(hint);
-
-  if (qcSubmitButton && qcSubmitButton.parentNode) {
-    qcSubmitButton.parentNode.insertBefore(wrapper, qcSubmitButton);
-  } else {
-    qcForm.appendChild(wrapper);
-  }
-
-  return wrapper;
-}
-
 function getQCDriveConcurrency() {
-  const select = document.getElementById('qc-drive-concurrency');
-  const value = Number(select && select.value ? select.value : QC_DRIVE_CONCURRENCY_DEFAULT);
-  return QC_DRIVE_CONCURRENCY_OPTIONS.includes(value)
-    ? value
-    : QC_DRIVE_CONCURRENCY_DEFAULT;
+  // Operational profile is intentionally fixed; no user-facing selector.
+  return QC_DRIVE_CONCURRENCY_DEFAULT;
 }
 
 function setQCProgress(message, state = 'info') {
@@ -1410,7 +1341,7 @@ async function submitQCForm(event) {
       formValues.pickingList !== pendingQCTransaction.pickingList
     ) {
       alert(
-        `Masih ada transaksi ${pendingQCTransaction.qcTransactionId} yang belum selesai di-upload. Gunakan DO Number dan Picking List yang sama untuk melanjutkan upload foto yang gagal.`
+        `Masih ada transaksi ${pendingQCTransaction.qcTransactionId} yang belum selesai di-upload. Gunakan DO Number dan nilai Picking List yang sama (termasuk jika kosong) untuk melanjutkan upload foto yang gagal.`
       );
       return;
     }
@@ -1659,7 +1590,6 @@ if (qcForm) {
   qcSubmitButton = qcForm.querySelector(
     'button[type="submit"], input[type="submit"]'
   );
-  ensureQCDriveConcurrencyControl();
   qcForm.addEventListener('submit', submitQCForm);
 }
 
