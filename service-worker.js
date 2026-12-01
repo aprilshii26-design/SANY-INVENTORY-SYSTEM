@@ -1,8 +1,8 @@
-/* SANY Inventory PWA service worker v1.0.1 */
+/* SANY Inventory PWA service worker v1.0.2 — forced shell refresh */
 'use strict';
 
 const CACHE_PREFIX = 'sany-inventory-shell-';
-const CACHE_NAME = CACHE_PREFIX + '1.0.1';
+const CACHE_NAME = CACHE_PREFIX + '1.0.2';
 
 function appUrl(path) {
   return new URL(path, self.registration.scope).toString();
@@ -17,6 +17,7 @@ const APP_SHELL = [
   'service-worker.js',
   'firebase-config.js',
   'manifest.json',
+  'sany-logo-white.png',
   'icons/icon-192.png',
   'icons/icon-512.png',
   'icons/apple-touch-icon.png'
@@ -25,8 +26,15 @@ const APP_SHELL = [
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE_NAME);
-    // All listed files must exist in the GitHub Pages repository.
-    await cache.addAll(APP_SHELL);
+    // Do not fail installation solely because an optional local asset is absent.
+    await Promise.all(APP_SHELL.map(async url => {
+      try {
+        const response = await fetch(url, { cache: 'reload' });
+        if (response && response.ok) await cache.put(url, response);
+      } catch (error) {
+        // Offline/optional asset: keep installing; runtime fallback handles it.
+      }
+    }));
     await self.skipWaiting();
   })());
 });
@@ -49,14 +57,14 @@ self.addEventListener('fetch', event => {
   // Never intercept Firebase, Google Apps Script, Drive, or other cross-origin traffic.
   if (url.origin !== self.location.origin) return;
 
-  // Navigations are network-first; cached app shell is the offline fallback.
+  // Navigation: network-first, then cached app shell as offline fallback.
   if (request.mode === 'navigate') {
     event.respondWith((async () => {
       try {
-        const response = await fetch(request);
+        const response = await fetch(request, { cache: 'no-store' });
         if (response && response.ok) {
           const cache = await caches.open(CACHE_NAME);
-          cache.put(appUrl('index.html'), response.clone());
+          await cache.put(appUrl('index.html'), response.clone());
         }
         return response;
       } catch (error) {
@@ -71,19 +79,19 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Same-origin app assets: stale-while-revalidate.
+  // Same-origin app assets: network-first to prevent old JS/CSS being served
+  // after a deployment; cached copy is used only when offline.
   event.respondWith((async () => {
-    const cache = await caches.open(CACHE_NAME);
-    const cached = await cache.match(request);
-    const networkPromise = fetch(request).then(response => {
-      if (response && response.ok) cache.put(request, response.clone());
+    try {
+      const response = await fetch(request, { cache: 'no-store' });
+      if (response && response.ok) {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.put(request, response.clone());
+      }
       return response;
-    }).catch(() => null);
-
-    if (cached) {
-      event.waitUntil(networkPromise);
-      return cached;
+    } catch (error) {
+      const cached = await caches.match(request);
+      return cached || new Response('', {status: 504});
     }
-    return await networkPromise || new Response('', {status: 504});
   })());
 });
