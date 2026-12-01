@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 1.9.3 — Optional Picking List + Fixed Concurrency 8 + PWA Cache Refresh
+ * Version 1.9.4 — Compact QC Status + Logistic-identical PWA Icon
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -21,8 +21,33 @@ const INVENTORY_API_URL =
 
 const views = [...document.querySelectorAll('.view')];
 
-// Remove legacy v1.9.0 dynamically injected concurrency control if present.
-document.getElementById('qc-drive-concurrency-control')?.remove();
+// Operational Drive concurrency is fixed at 8 and never exposed in the UI.
+function removeLegacyConcurrencyControl(root = document) {
+  root.querySelectorAll(
+    '#qc-drive-concurrency-control, .qc-drive-concurrency-control, [data-qc-drive-concurrency-control], [id*="drive-concurrency"]'
+  ).forEach(element => element.remove());
+
+  // Remove only the compact legacy control wrapper; never its parent form.
+  root.querySelectorAll('select').forEach(select => {
+    let candidate = select.parentElement;
+    while (candidate && candidate !== document.body && candidate.tagName !== 'FORM') {
+      if (/drive\s+upload\s+concurrency/i.test(candidate.textContent || '')) {
+        if (!candidate.querySelector('#qc-form, #do-number, #picking-list')) {
+          candidate.remove();
+        }
+        break;
+      }
+      candidate = candidate.parentElement;
+    }
+  });
+}
+
+removeLegacyConcurrencyControl();
+if (document.body && typeof MutationObserver !== 'undefined') {
+  const concurrencyObserver = new MutationObserver(() => removeLegacyConcurrencyControl());
+  concurrencyObserver.observe(document.body, { childList: true, subtree: true });
+  window.setTimeout(() => concurrencyObserver.disconnect(), 3000);
+}
 
 const loginButton =
   document.getElementById('google-login-btn');
@@ -1425,7 +1450,7 @@ async function submitQCForm(event) {
       );
       clearCompletedQCForm();
       setQCProgress(
-        `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua foto telah tersimpan.`,
+        `Dokumentasi QC berhasil disimpan.\nID Transaksi: ${completedQCId} · ${totalUploaded} foto`,
         'success'
       );
       return;
@@ -1492,21 +1517,26 @@ async function submitQCForm(event) {
       }
 
       processedBeforeBatch += batch.length;
-      let diagnosticLine = '';
       if (batchMetrics) {
         const server = batchMetrics.server || {};
-        const mb = value => (Number(value || 0) / (1024 * 1024)).toFixed(2);
-        const groupTrace = Array.isArray(server.driveGroups)
-          ? server.driveGroups.map(group => `${group.requestCount}req/${group.successCount ?? 0}ok/${group.failureCount ?? 0}fail build:${group.buildMs ?? 'n/a'} fetch:${group.networkMs}ms`).join(' | ')
-          : 'n/a';
-        const formatTrace = Object.entries(batchMetrics.formatCounts || {}).map(([format, count]) => `${format}:${count}`).join(', ') || 'n/a';
-        const ct = batchMetrics.clientTransport || {};
-        const dp = batchMetrics.doPostTimings || {};
-        diagnosticLine = `\nPrep ${batchMetrics.preparationMs} ms | API roundtrip ${batchMetrics.apiRoundTripMs} ms | CLIENT token ${ct.tokenMs ?? 'n/a'}; JSON ${ct.payloadBuildMs ?? 'n/a'} ms/${mb(ct.payloadBytes)} MB; iframe setup ${ct.iframeSetupMs ?? 'n/a'} ms; submit→message ${ct.submitToMessageMs ?? 'n/a'} ms | doPost parse ${dp.parseMs ?? 'n/a'}; auth ${dp.authMs ?? 'n/a'}; router ${dp.routerMs ?? 'n/a'}; total ${dp.totalMs ?? 'n/a'} ms | platform/iframe residual ${batchMetrics.platformIframeResidualMs ?? 'n/a'} ms (bukan network murni) | Engine ${server.totalMs ?? 'n/a'} ms [validasi ${server.validationMs ?? 'n/a'}; lock ${server.lockWaitMs ?? 'n/a'}; setup ${server.setupMs ?? 'n/a'}; index ${server.indexReadMs ?? 'n/a'}] | Drive ${server.driveMs ?? 'n/a'} ms (recovery ${server.driveRecoveryMs ?? 'n/a'}; build ${server.driveBuildMs ?? 'n/a'}; fetch ${server.driveNetworkMs ?? 'n/a'}) | Concurrency ${server.requestedDriveConcurrency ?? selectedDriveConcurrency} | Groups [${groupTrace}] | HTTP 403/429: ${server.rateLimitResponseCount ?? 0} | Sheets ${server.sheetWriteMs ?? 'n/a'} ms | ${mb(batchMetrics.originalBytes)} → ${mb(batchMetrics.uploadBytes)} MB (-${batchMetrics.savingPercent}%) | Kompresi/resized ${batchMetrics.compressedCount}/${batch.length}; file kecil ${batchMetrics.compressionSkippedSmall}; format dipertahankan ${batchMetrics.compressionSkippedFormat}; fallback ${batchMetrics.compressionFallbacks} | Format [${formatTrace}] | Cache ${server.cacheHit ? 'HIT' : 'MISS'}`;
+        console.info('[SANY QC] Batch diagnostics', {
+          transactionId: pendingQCTransaction.qcTransactionId,
+          batch: batchIndex + 1,
+          batchCount: batches.length,
+          preparationMs: batchMetrics.preparationMs,
+          apiRoundTripMs: batchMetrics.apiRoundTripMs,
+          clientTransport: batchMetrics.clientTransport || {},
+          doPost: batchMetrics.doPostTimings || {},
+          platformIframeResidualMs: batchMetrics.platformIframeResidualMs,
+          server: batchMetrics.server || {},
+          originalBytes: batchMetrics.originalBytes,
+          uploadBytes: batchMetrics.uploadBytes,
+          formatCounts: batchMetrics.formatCounts || {}
+        });
       }
 
       setQCProgress(
-        `QC ${pendingQCTransaction.qcTransactionId}\nBatch ${batchIndex + 1}/${batches.length} selesai\nBerhasil: ${uploadedPhotoIds.size}\nGagal/perlu retry: ${failed}\nSisa antrean: ${Math.max(0, total - completed - failed)}${diagnosticLine}`,
+        `Mengunggah dokumentasi QC\nID Transaksi: ${pendingQCTransaction.qcTransactionId}\nProgres: ${uploadedPhotoIds.size}/${total} foto\nPerlu diulang: ${failed} foto`,
         failed > 0 ? 'error' : 'info'
       );
     }
@@ -1566,9 +1596,64 @@ async function submitQCForm(event) {
     }));
     const finalFormatTrace = Object.entries(totalFormatCounts).map(([format, count]) => `${format}:${count}`).join(', ') || 'n/a';
 
+    const qcDiagnostics = {
+      transactionId: completedQCId,
+      totalPhotos: completed,
+      image: {
+        originalMB: toMB(totalOriginalBytes),
+        uploadMB: toMB(totalUploadBytes),
+        savingPercent: totalSavingPercent,
+        compressedCount: totalCompressedCount,
+        skippedSmall: totalSmallSkipped,
+        skippedFormat: totalFormatSkipped,
+        fallbacks: totalCompressionFallbacks,
+        formats: totalFormatTrace
+      },
+      client: {
+        preparationMs: totalPrepareMs,
+        apiRoundTripMs: totalApiMs,
+        firebaseTokenMs: totalClientTokenMs,
+        payloadBuildMs: totalPayloadBuildMs,
+        payloadBytes: totalPayloadBytes,
+        iframeSetupMs: totalIframeSetupMs,
+        submitToMessageMs: totalSubmitToMessageMs
+      },
+      doPost: {
+        totalMs: totalDoPostMs,
+        parseMs: totalDoPostParseMs,
+        authMs: totalDoPostAuthMs,
+        routerMs: totalDoPostRouterMs,
+        platformIframeResidualMs: totalPlatformIframeResidualMs
+      },
+      engine: {
+        totalMs: totalServerMs,
+        validationMs: totalValidationMs,
+        lockWaitMs: totalLockWaitMs,
+        setupMs: totalSetupMs,
+        indexReadMs: totalIndexReadMs,
+        driveRecoveryMs: totalRecoveryMs,
+        driveBuildMs: totalDriveBuildMs,
+        driveFetchMs: totalDriveNetworkMs,
+        driveTotalMs: totalDriveMs,
+        sheetsMs: totalSheetMs
+      },
+      drive: {
+        concurrency: selectedDriveConcurrency,
+        groups: groupTrace,
+        rateLimitResponses,
+        batchCount: qcMetrics.length,
+        cacheHits,
+        cacheBatches: qcMetrics.length
+      }
+    };
+
+    // Detailed timings remain available to support troubleshooting, but are
+    // intentionally kept out of the PIC-facing success panel.
+    console.info('[SANY QC] Upload diagnostics', qcDiagnostics);
+
     clearCompletedQCForm();
     setQCProgress(
-      `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua ${completed} foto telah tersimpan.\n\nUKURAN FOTO: ${toMB(totalOriginalBytes)} → ${toMB(totalUploadBytes)} MB (-${totalSavingPercent}%)\nWAKTU PERSIAPAN FOTO: ${totalPrepareMs} ms\nWAKTU API ROUNDTRIP: ${totalApiMs} ms\n  - Firebase token: ${totalClientTokenMs} ms\n  - JSON payload build: ${totalPayloadBuildMs} ms\n  - Payload size: ${toMB(totalPayloadBytes)} MB\n  - Iframe/form setup: ${totalIframeSetupMs} ms\n  - Submit→postMessage: ${totalSubmitToMessageMs} ms\nWAKTU doPost: ${totalDoPostMs} ms\n  - Request parse: ${totalDoPostParseMs} ms\n  - Firebase/USER_ACCESS auth: ${totalDoPostAuthMs} ms\n  - Router + engine: ${totalDoPostRouterMs} ms\n  - Platform/iframe residual: ${totalPlatformIframeResidualMs} ms (bukan network murni)\nWAKTU ENGINE: ${totalServerMs} ms\n  - Validasi: ${totalValidationMs} ms\n  - Lock wait: ${totalLockWaitMs} ms\n  - Setup: ${totalSetupMs} ms\n  - Index read: ${totalIndexReadMs} ms\n  - Drive recovery: ${totalRecoveryMs} ms\n  - Drive build: ${totalDriveBuildMs} ms\n  - Drive fetch: ${totalDriveNetworkMs} ms\n  - Drive total: ${totalDriveMs} ms\n  - Sheets: ${totalSheetMs} ms\nDRIVE CONCURRENCY: ${selectedDriveConcurrency}\nDRIVE GROUPS: [${groupTrace}]\nHTTP 403/429: ${rateLimitResponses}\nBATCH API: ${qcMetrics.length}\nKOMPRESI/RESIZE: ${totalCompressedCount}/${completed}\nDILEWATI KARENA FILE KECIL: ${totalSmallSkipped}\nFORMAT DIPERTAHANKAN: ${totalFormatSkipped}\nFALLBACK KOMPRESI: ${totalCompressionFallbacks}\nFORMAT FOTO: ${finalFormatTrace}\nCACHE: ${cacheHits}/${qcMetrics.length} batch HIT`,
+      `Dokumentasi QC berhasil disimpan.\nID Transaksi: ${completedQCId} · ${completed} foto`,
       'success'
     );
   } catch (error) {
