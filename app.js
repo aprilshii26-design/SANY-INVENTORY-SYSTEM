@@ -547,11 +547,9 @@ const PHOTO_UPLOAD_TYPE = {
   part: 'PART'
 };
 
-// Adaptive compression + cached batch profile v1.3.0.
-// Match server capacity (5 photos). Original-size grouping keeps each request
-// below the server's Base64 cap; prepared image copies may be smaller.
-// Batches remain sequential because the backend uses ScriptLock for safe writes.
-const QC_BATCH_MAX_FILES = 5;
+// Parallel Drive upload profile v1.4.0. One API request can carry up to 24 photos;
+// backend uploads Drive files in parallel groups while writing Sheets once.
+const QC_BATCH_MAX_FILES = 24;
 const QC_BATCH_TARGET_BYTES = 9 * 1024 * 1024;
 
 // Adaptive compression profile. Original files remain untouched in browser state.
@@ -564,6 +562,8 @@ const QC_IMAGE_COMPRESS_THRESHOLD = 450 * 1024;
 const photoIds = new WeakMap();
 const previewUrls = new WeakMap();
 const uploadedPhotoIds = new Set();
+// Track only Photo IDs that need backend recovery lookup after a failed/uncertain attempt.
+const qcRetryPhotoIds = new Set();
 
 let pendingQCTransaction = null;
 let qcSubmitting = false;
@@ -1078,6 +1078,9 @@ async function uploadQCPhotoBatch(items, transaction) {
     doNumber: transaction.doNumber,
     pickingList: transaction.pickingList,
     remarks: transaction.remarks || '',
+    retryPhotoIds: items
+      .map(item => getPhotoId(item.file))
+      .filter(photoId => qcRetryPhotoIds.has(photoId)),
     photos: preparedPhotos.map(photo => ({
       photoId: photo.photoId,
       photoType: photo.photoType,
@@ -1179,6 +1182,7 @@ function clearCompletedQCForm() {
   photoState.picking = [];
   photoState.part = [];
   uploadedPhotoIds.clear();
+  qcRetryPhotoIds.clear();
   pendingQCTransaction = null;
   qcCreationUncertain = false;
 
@@ -1387,9 +1391,11 @@ async function submitQCForm(event) {
 
           if (result && result.ok === true) {
             uploadedPhotoIds.add(photoId);
+            qcRetryPhotoIds.delete(photoId);
             completed++;
             renderPhotos(item.kind);
           } else {
+            qcRetryPhotoIds.add(photoId);
             failed++;
             errors.push(
               `${item.file.name || 'Foto'}: ${result?.message || 'Server tidak mengonfirmasi foto ini.'}`
@@ -1401,6 +1407,7 @@ async function submitQCForm(event) {
         // Retry memakai Photo ID yang sama dan backend akan memulihkan
         // file/log yang sebelumnya sempat tersimpan.
         for (const item of batch) {
+          qcRetryPhotoIds.add(getPhotoId(item.file));
           failed++;
           errors.push(
             `${item.file.name || 'Foto'}: ${batchError.message || 'Request batch gagal.'}`
@@ -1414,7 +1421,7 @@ async function submitQCForm(event) {
       if (batchMetrics) {
         const server = batchMetrics.server || {};
         const mb = value => (Number(value || 0) / (1024 * 1024)).toFixed(2);
-        diagnosticLine = `\nPrep ${batchMetrics.preparationMs} ms | API ${batchMetrics.apiRoundTripMs} ms | Server ${server.totalMs ?? 'n/a'} ms | Drive ${server.driveMs ?? 'n/a'} ms | Sheets ${server.sheetWriteMs ?? 'n/a'} ms | ${mb(batchMetrics.originalBytes)} → ${mb(batchMetrics.uploadBytes)} MB (-${batchMetrics.savingPercent}%) | Cache ${server.cacheHit ? 'HIT' : 'MISS'}`;
+        diagnosticLine = `\nPrep ${batchMetrics.preparationMs} ms | API ${batchMetrics.apiRoundTripMs} ms | Server ${server.totalMs ?? 'n/a'} ms | Drive ${server.driveMs ?? 'n/a'} ms (REST ${server.driveApiMs ?? 'n/a'} ms; recovery ${server.driveRecoveryMs ?? 'n/a'} ms; ${server.driveApiRequestCount ?? 'n/a'} file req; groups ${server.parallelGroupSize ?? 'n/a'}) | Sheets ${server.sheetWriteMs ?? 'n/a'} ms | ${mb(batchMetrics.originalBytes)} → ${mb(batchMetrics.uploadBytes)} MB (-${batchMetrics.savingPercent}%) | Cache ${server.cacheHit ? 'HIT' : 'MISS'}`;
       }
 
       setQCProgress(
@@ -1450,7 +1457,7 @@ async function submitQCForm(event) {
 
     clearCompletedQCForm();
     setQCProgress(
-      `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua ${completed} foto telah tersimpan.\n\nUKURAN FOTO: ${toMB(totalOriginalBytes)} → ${toMB(totalUploadBytes)} MB (-${totalSavingPercent}%)\nWAKTU PERSIAPAN: ${totalPrepareMs} ms\nWAKTU API: ${totalApiMs} ms\nWAKTU SERVER: ${totalServerMs} ms\n  - Drive: ${totalDriveMs} ms\n  - Sheets: ${totalSheetMs} ms\nCACHE: ${cacheHits}/${qcMetrics.length} batch HIT`,
+      `QC BERHASIL\nTransaction ID: ${completedQCId}\nSemua ${completed} foto telah tersimpan.\n\nUKURAN FOTO: ${toMB(totalOriginalBytes)} → ${toMB(totalUploadBytes)} MB (-${totalSavingPercent}%)\nWAKTU PERSIAPAN: ${totalPrepareMs} ms\nWAKTU API: ${totalApiMs} ms\nWAKTU SERVER: ${totalServerMs} ms\n  - Drive total: ${totalDriveMs} ms\n  - Sheets: ${totalSheetMs} ms\nBATCH API: ${qcMetrics.length}\nCACHE: ${cacheHits}/${qcMetrics.length} batch HIT`,
       'success'
     );
   } catch (error) {
