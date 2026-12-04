@@ -964,6 +964,23 @@ async function renderPhotos(kind) {
   });
 }
 
+
+// Coalesce rapid status changes from parallel workers into a single gallery redraw.
+const qcPendingPhotoRenders = new Set();
+let qcPhotoRenderFrame = 0;
+function scheduleQCPhotoRender(kind) {
+  qcPendingPhotoRenders.add(kind);
+  if (qcPhotoRenderFrame) return;
+  qcPhotoRenderFrame = window.requestAnimationFrame(async () => {
+    qcPhotoRenderFrame = 0;
+    const kinds = Array.from(qcPendingPhotoRenders);
+    qcPendingPhotoRenders.clear();
+    await Promise.all(kinds.map(name => renderPhotos(name).catch(error => {
+      console.warn('[SANY QC] Photo gallery refresh deferred:', name, error);
+    })));
+  });
+}
+
 function buildQCPhotoFileRecord(file, kind, draft) {
   const photoId = getPhotoId(file);
   const mimeType = inferQCMimeType(file);
@@ -1113,7 +1130,7 @@ async function uploadOneQCPhoto(record) {
   record.updatedAt = new Date().toISOString();
   record.error = '';
   await qcDBPut('photos', record);
-  await renderPhotos(record.kind);
+  scheduleQCPhotoRender(record.kind);
 
   try {
     const dataUrl = await fileToDataUrl(record.blob);
@@ -1146,22 +1163,24 @@ async function uploadOneQCPhoto(record) {
     record.error = '';
     await qcDBPut('photos', record);
     uploadedPhotoIds.add(record.photoId);
+    console.info('[SANY QC] Photo upload completed', { photoId: record.photoId, fileSize: record.fileSize, clientTransport: response.__clientTransport || null });
     currentLocalDraft.lastActivityAt = new Date().toISOString();
     await qcDBPut('transactions', currentLocalDraft);
-    await renderPhotos(record.kind);
+    scheduleQCPhotoRender(record.kind);
     return { ok: true, photoId: record.photoId, fileId: record.fileId };
   } catch (error) {
     record.status = 'FAILED';
     record.error = String(error.message || error).slice(0, 400);
     record.updatedAt = new Date().toISOString();
     await qcDBPut('photos', record);
-    await renderPhotos(record.kind);
+    scheduleQCPhotoRender(record.kind);
     console.error('[SANY QC] Photo upload failed:', record.photoId, error);
     return { ok: false, photoId: record.photoId, message: record.error };
   }
 }
 
 async function runQCUploadWorkers(records) {
+  const queueStartedAt = performance.now();
   let nextIndex = 0;
   let succeeded = 0;
   let failed = 0;
@@ -1183,7 +1202,13 @@ async function runQCUploadWorkers(records) {
     }
   });
   await Promise.all(workers);
-  return { succeeded, failed, errors };
+  const durationMs = Math.round(performance.now() - queueStartedAt);
+  console.info('[SANY QC] Upload queue completed', {
+    photoCount: records.length, succeeded, failed, concurrency: QC_DRIVE_CONCURRENCY_DEFAULT,
+    durationMs, averageMsPerPhoto: records.length ? Math.round(durationMs / records.length) : 0
+  });
+  await Promise.all(['picking', 'part'].map(kind => renderPhotos(kind).catch(() => {})));
+  return { succeeded, failed, errors, durationMs }; 
 }
 
 async function startQCUploadPipeline(retryFailed) {
