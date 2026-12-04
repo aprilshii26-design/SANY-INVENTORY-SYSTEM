@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 2.0.2 — Dashboard pending transactions + focused QC form
+ * Version 2.0.3 — Faster finalization + retry status reconciliation
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -178,7 +178,7 @@ function isTrustedAppsScriptOrigin(origin) {
 
 const INVENTORY_API_TIMEOUT_MS = 240000;
 
-function callInventoryApi(action, data = {}) {
+function callInventoryApi(action, data = {}, options = {}) {
   const callStartedAt = performance.now();
 
   return new Promise((resolve, reject) => {
@@ -319,7 +319,7 @@ function callInventoryApi(action, data = {}) {
               'Waktu tunggu API habis. Periksa koneksi dan status Apps Script sebelum mengulang transaksi.'
             )
           );
-        }, INVENTORY_API_TIMEOUT_MS);
+        }, Math.max(5000, Number(options.timeoutMs) || INVENTORY_API_TIMEOUT_MS));
 
         submittedAt = performance.now();
         const formSubmitStartedAt = performance.now();
@@ -1303,57 +1303,146 @@ async function submitQCForm(event) {
 
   qcSubmitting = true;
   let finalized = false;
+  let retryLabel = 'COBA FINALISASI LAGI';
+  let completedId = '';
+  let finalizationTimer = null;
+  let finalizationStartedAt = 0;
+  let finalizationPhotoCount = 0;
   setQCSubmitBusy(true, 'SEDANG MENYELESAIKAN...');
-  setQCProgress('Memeriksa foto dan menyimpan transaksi QC. Jangan tekan tombol lagi.', 'info');
+  setQCProgress('Memastikan seluruh foto sudah tersimpan sebelum finalisasi...', 'info');
+
   try {
     await updateLocalDraftFromForm();
     if (!currentLocalDraft) throw new Error('Draft transaksi tidak ditemukan. Pilih foto terlebih dahulu.');
 
-    // Ensure queued/failed photos are reconciled before the finalization call.
+    // Recover queued/failed photo uploads before finalization.
     await startQCUploadPipeline(true);
     const photos = await getPhotosForCurrentDraft();
     const notReady = photos.filter(p => p.status !== 'REGISTERED');
     if (notReady.length) {
-      throw new Error(`${notReady.length} foto belum siap. Periksa status foto lalu tekan COBA LAGI. Foto yang sudah berhasil tidak perlu diunggah ulang.`);
+      retryLabel = 'PERIKSA & ULANGI FOTO';
+      throw new Error(`${notReady.length} foto belum siap. Foto yang sudah berhasil tidak perlu diunggah ulang.`);
     }
+
     const picking = photos.filter(p => p.photoType === 'PICKING_LIST').length;
     const part = photos.filter(p => p.photoType === 'PART').length;
     if (!picking || !part) throw new Error('Minimal satu foto Picking List dan satu foto Item / Part wajib tersedia.');
 
-    const completedId = currentLocalDraft.qcTransactionId;
+    completedId = currentLocalDraft.qcTransactionId;
+    if (!completedId) throw new Error('QC Transaction ID belum tersedia. Coba periksa transaksi kembali.');
+
+    // The queue pipeline may update the status message. Replace it with a
+    // truthful finalization message after all photo uploads are confirmed.
+    finalizationPhotoCount = photos.length;
+    finalizationStartedAt = Date.now();
+    const updateFinalizationWaitMessage = () => {
+      const elapsedSeconds = Math.floor((Date.now() - finalizationStartedAt) / 1000);
+      setQCProgress(
+        `${finalizationPhotoCount} foto sudah tersimpan di Drive. Sedang memfinalisasi transaksi QC (${elapsedSeconds} detik). Mohon jangan tutup halaman atau tekan tombol lagi.`,
+        'info'
+      );
+    };
+    updateFinalizationWaitMessage();
+    finalizationTimer = window.setInterval(updateFinalizationWaitMessage, 5000);
+
     const response = await callInventoryApi('FINALIZE_QC_TRANSACTION', {
       qcTransactionId: completedId
-    });
+    }, { timeoutMs: 120000 });
     const final = response.finalized || {};
-    if (final.status !== 'FINALIZED') throw new Error('Server belum mengonfirmasi status FINALIZED. Silakan coba lagi.');
-    const total = Number(final.photoCount || photos.length);
-    console.info('[SANY QC] Finalized', { qcTransactionId: completedId, photoCount: total, status: final.status, duplicate: Boolean(final.duplicate) });
+    if (final.status !== 'FINALIZED') throw new Error('Server belum mengonfirmasi status FINALIZED. Silakan periksa status transaksi.');
 
-    // Mark the local draft finalized before cleanup. If cleanup is interrupted,
-    // session recovery must not reopen a transaction already finalized on server.
-    if (currentLocalDraft) {
-      currentLocalDraft.status = 'FINALIZED';
-      currentLocalDraft.finalizedAt = new Date().toISOString();
-      await qcDBPut('transactions', currentLocalDraft);
-    }
+    const total = Number(final.photoCount || photos.length);
+    console.info('[SANY QC] Finalized', {
+      qcTransactionId: completedId,
+      photoCount: total,
+      status: final.status,
+      duplicate: Boolean(final.duplicate),
+      timings: final.timings || null,
+      clientTransport: response.__clientTransport || null
+    });
+    await markLocalQCFinalizedAndShowSuccess(completedId, total);
     finalized = true;
-    try {
-      await clearCompletedQCForm();
-    } catch (cleanupError) {
-      console.warn('[SANY QC] Local queue cleanup deferred after finalization:', cleanupError);
-      resetQCInMemoryState();
-    }
-    showQCFinalSuccess(completedId, total);
   } catch (error) {
+    if (finalizationTimer) {
+      window.clearInterval(finalizationTimer);
+      finalizationTimer = null;
+    }
     console.error('[SANY QC] Finalization failed:', error);
-    setQCProgress('Belum berhasil disimpan. ' + (error.message || error) + ' Foto yang sudah masuk Drive tetap tersimpan.', 'error');
-    setQCSubmitBusy(false, 'COBA LAGI');
+
+    // The server may have committed successfully while its response was lost.
+    // Reconcile server status before asking the PIC to retry.
+    let remoteStatus = '';
+    let remotePhotoCount = 0;
+    let remotePendingCount = 0;
+    if (completedId) {
+      try {
+        const statusResponse = await callInventoryApi('GET_QC_TRANSACTION_STATUS', {
+          qcTransactionId: completedId
+        }, { timeoutMs: 20000 });
+        const remote = statusResponse.detail || {};
+        remoteStatus = String(remote.transaction && remote.transaction.status || '').toUpperCase();
+        remotePhotoCount = Array.isArray(remote.photos)
+          ? remote.photos.filter(photo => ['UPLOADED', 'SUCCESS'].includes(String(photo.status).toUpperCase())).length
+          : 0;
+        remotePendingCount = Array.isArray(remote.photos)
+          ? remote.photos.filter(photo => !['UPLOADED', 'SUCCESS'].includes(String(photo.status).toUpperCase())).length
+          : 0;
+      } catch (statusError) {
+        console.warn('[SANY QC] Unable to reconcile finalization status:', statusError);
+      }
+    }
+
+    if (remoteStatus === 'FINALIZED') {
+      console.warn('[SANY QC] Server had already finalized the transaction; recovering the lost response.', completedId);
+      await markLocalQCFinalizedAndShowSuccess(completedId, remotePhotoCount || (await getPhotosForCurrentDraft()).length);
+      finalized = true;
+    } else {
+      let localPhotos = [];
+      try { localPhotos = await getPhotosForCurrentDraft(); } catch (_) {}
+      const pendingPhotos = localPhotos.filter(photo => photo.status !== 'REGISTERED');
+      const hasPendingUploads = pendingPhotos.length > 0 || remotePendingCount > 0;
+      retryLabel = hasPendingUploads ? 'PERIKSA & ULANGI FOTO' : 'COBA FINALISASI LAGI';
+
+      const detail = remoteStatus
+        ? `Status server saat ini: ${remoteStatus}. `
+        : 'Status akhir belum dapat dikonfirmasi ke server. ';
+      const safeMessage = error && error.message ? error.message : 'Terjadi gangguan komunikasi.';
+      setQCProgress(
+        `${detail}${safeMessage}\nFoto yang sudah tersimpan di Drive tetap aman. ${hasPendingUploads ? 'Periksa foto yang belum selesai; foto yang sudah berhasil tidak perlu diunggah ulang.' : 'Tekan COBA FINALISASI LAGI untuk melanjutkan transaksi yang sama; foto tidak akan diunggah ulang.'}`,
+        'error'
+      );
+    }
   } finally {
+    if (finalizationTimer) {
+      window.clearInterval(finalizationTimer);
+      finalizationTimer = null;
+    }
     qcSubmitting = false;
-    if (!finalized) setQCSubmitBusy(false, 'COBA LAGI');
+    if (!finalized) setQCSubmitBusy(false, retryLabel);
     await renderPhotos('picking');
     await renderPhotos('part');
   }
+}
+
+async function markLocalQCFinalizedAndShowSuccess(qcTransactionId, photoCount) {
+  // The backend FINALIZED status is authoritative. A local IndexedDB write
+  // failure must not hide a transaction that the server has already committed.
+  if (currentLocalDraft) {
+    try {
+      currentLocalDraft.status = 'FINALIZED';
+      currentLocalDraft.finalizedAt = new Date().toISOString();
+      await qcDBPut('transactions', currentLocalDraft);
+    } catch (localStateError) {
+      console.warn('[SANY QC] Server finalized; local status update will be recovered later:', localStateError);
+    }
+  }
+  try {
+    await clearCompletedQCForm();
+  } catch (cleanupError) {
+    console.warn('[SANY QC] Local queue cleanup deferred after finalization:', cleanupError);
+    resetQCInMemoryState();
+  }
+  showQCFinalSuccess(qcTransactionId, photoCount);
 }
 
 // If the user selects photos before entering a DO Number, the Blob stays in
@@ -1705,5 +1794,5 @@ openQCQueueDB().then(() => requestQCPersistentStorage()).catch(error => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC AUTO RELAY 2.0.2'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC AUTO RELAY 2.0.3'
 );
