@@ -344,8 +344,20 @@ input:focus, textarea:focus { border-color: var(--sany-red); box-shadow: 0 0 0 3
 .remarks-group { margin-top: 3px; }
 textarea { min-height: 76px; resize: vertical; }
 .notice { padding: 12px; border-radius: 8px; color: #80520a; background: #fff5e8; font-size: 11px; line-height: 1.5; }
-.submit-button { width: 100%; padding: 14px; }
-.implementation-note { margin: 0; color: #777; font-size: 11px; line-height: 1.45; text-align: center; }
+.submit-button { width: 100%; min-height: 48px; padding: 14px; transition: opacity .15s ease, background-color .15s ease; }
+.submit-button.is-busy { position: relative; }
+.submit-button.is-busy::before { content: ""; display: inline-block; width: 13px; height: 13px; margin-right: 9px; vertical-align: -2px; border: 2px solid #ffffff80; border-top-color: #fff; border-radius: 50%; animation: qc-submit-spin .7s linear infinite; }
+@keyframes qc-submit-spin { to { transform: rotate(360deg); } }
+.qc-final-success { max-width: 520px; margin: 24px auto 4px; padding: 26px 22px; border: 1px solid #cce8d3; border-radius: 12px; background: #f4fbf5; text-align: center; }
+.qc-final-success-icon { width: 58px; height: 58px; display: grid; place-items: center; margin: 0 auto 12px; border-radius: 50%; color: #fff; background: #188038; font-size: 34px; font-weight: 700; }
+.qc-final-success h3 { margin: 0 0 6px; color: #176b32; font-size: 22px; }
+.qc-final-success > p { margin: 0 0 19px; color: #53645a; font-size: 13px; }
+.qc-final-success-details { display: grid; gap: 10px; margin: 0 0 20px; padding: 14px; border-radius: 9px; background: #fff; text-align: left; }
+.qc-final-success-details > div { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.qc-final-success-details span { color: #718078; font-size: 10px; font-weight: 700; letter-spacing: .04em; }
+.qc-final-success-details strong { color: #202a23; font-size: 12px; text-align: right; overflow-wrap: anywhere; }
+.qc-final-success-details .qc-finalized-label { color: #188038; }
+#qc-new-transaction-btn { width: 100%; min-height: 46px; }
 
 /* ===== FOOTER: same spacing and typography as Logistic ===== */
 footer.sany-footer {
@@ -436,18 +448,65 @@ footer.sany-footer {
 }
 
 
-/* QC v2.0.0 — recoverable open transaction list */
-.qc-open-transactions-panel {
-  margin: 0 0 18px;
-  padding: 12px;
+/* QC v2.0.2 — outstanding transactions live on the dashboard, not in the entry form */
+.dashboard-qc-open-panel {
+  margin: 18px 0 0;
+  padding: 15px;
   border: 1px solid #e0e3e7;
-  border-radius: 12px;
-  background: #fafbfc;
+  border-radius: 14px;
+  background: rgba(255,255,255,.94);
+  box-shadow: 0 3px 12px #00000008;
+}
+.dashboard-qc-open-heading,
+.dashboard-qc-open-title,
+.qc-open-transaction-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.dashboard-qc-open-heading { margin-bottom: 8px; }
+.dashboard-qc-open-title { justify-content: flex-start; }
+.dashboard-qc-open-title h3 { margin: 0; font-size: 16px; }
+.qc-open-count {
+  min-width: 23px;
+  height: 23px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0 6px;
+  border-radius: 99px;
+  color: #8e1117;
+  background: #fdebed;
+  font-size: 11px;
+  font-weight: 700;
 }
 .qc-open-transaction-card {
-  border: 1px solid #dfe3e8;
-  border-radius: 9px;
-  padding: 10px;
-  margin: 8px 0;
+  display: grid;
+  gap: 8px;
+  border: 1px solid #e4e7eb;
+  border-radius: 10px;
+  padding: 12px;
+  margin: 9px 0 0;
   background: #fff;
+}
+.qc-open-transaction-top strong { min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
+.qc-open-status {
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  border-radius: 99px;
+  color: #7b5200;
+  background: #fff3d6;
+  font-size: 10px;
+  font-weight: 700;
+}
+.qc-open-status.stale { color: #8e1117; background: #fdebed; }
+.qc-open-transaction-meta { margin: 0; color: #626b75; font-size: 11px; line-height: 1.45; }
+.qc-resume-button { justify-self: start; min-height: 36px; }
+.qc-open-load-error { margin: 8px 0 0; color: #9b1c1c; font-size: 12px; }
+@media (max-width: 600px) {
+  .dashboard-qc-open-panel { margin-top: 14px; padding: 12px; }
+  .dashboard-qc-open-heading { align-items: flex-start; }
+  .dashboard-qc-open-title h3 { font-size: 14px; }
+  .qc-open-transaction-card { padding: 10px; }
+  .qc-resume-button { width: 100%; }
 }
