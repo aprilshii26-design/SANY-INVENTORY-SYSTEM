@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 2.0.6 — Dynamic immediate upload workers; original photo bytes preserved
+ * Version 2.0.7 — completed form reset + timezone diagnostics; original photo bytes preserved
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -822,6 +822,71 @@ async function updateQCSubmitAvailability() {
   }
 }
 
+/** Delete all IndexedDB photo records and the transaction record for one finalized draft. */
+async function deleteQCIndexedDBDraft_(localDraftId) {
+  if (!localDraftId) return;
+  const db = await openQCQueueDB();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(['photos', 'transactions'], 'readwrite');
+    const photoStore = tx.objectStore('photos');
+    const transactionStore = tx.objectStore('transactions');
+    const cursorRequest = photoStore.index('localDraftId').openCursor(IDBKeyRange.only(localDraftId));
+    cursorRequest.onsuccess = () => {
+      const cursor = cursorRequest.result;
+      if (cursor) {
+        cursor.delete();
+        cursor.continue();
+      }
+    };
+    cursorRequest.onerror = () => reject(cursorRequest.error || new Error('Gagal membersihkan foto lokal QC.'));
+    transactionStore.delete(localDraftId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Gagal membersihkan draft QC lokal.'));
+    tx.onabort = () => reject(tx.error || new Error('Pembersihan draft QC dibatalkan.'));
+  });
+}
+
+/** Clear all visible QC form controls and gallery state after server FINALIZED. */
+function resetQCFormInputsAndGallery_() {
+  if (qcForm) qcForm.reset();
+  ['do-number', 'picking-list', 'remarks', 'picking-camera', 'picking-upload', 'part-camera', 'part-upload']
+    .forEach(id => {
+      const element = document.getElementById(id);
+      if (element) element.value = '';
+    });
+  const pickingCount = document.getElementById('picking-count');
+  const partCount = document.getElementById('part-count');
+  const pickingPreviews = document.getElementById('picking-previews');
+  const partPreviews = document.getElementById('part-previews');
+  if (pickingCount) pickingCount.textContent = `0/${MAX_PICKING_PHOTOS} foto dipilih`;
+  if (partCount) partCount.textContent = '0 foto dipilih';
+  if (pickingPreviews) pickingPreviews.replaceChildren();
+  if (partPreviews) partPreviews.replaceChildren();
+  if (qcProgressElement) {
+    qcProgressElement.textContent = '';
+    qcProgressElement.style.display = 'none';
+  }
+}
+
+/**
+ * This helper was called after finalization but was missing in v2.0.6.
+ * The server is already FINALIZED at this point, so cleanup is local-only and
+ * must never submit or upload anything again.
+ */
+async function clearCompletedQCForm() {
+  const finalizedDraft = currentLocalDraft;
+  const localDraftId = finalizedDraft && finalizedDraft.localDraftId;
+  try {
+    if (localDraftId) await deleteQCIndexedDBDraft_(localDraftId);
+  } catch (cleanupError) {
+    // Do not hide a server-confirmed FINALIZED success just because local cleanup failed.
+    console.warn('[SANY QC] Local finalized draft cleanup deferred:', cleanupError);
+  } finally {
+    resetQCInMemoryState();
+    resetQCFormInputsAndGallery_();
+  }
+}
+
 function showQCFinalSuccess(qcTransactionId, photoCount) {
   const panel = document.getElementById('qc-final-success');
   const idNode = document.getElementById('qc-final-success-id');
@@ -837,11 +902,10 @@ function startNewQCTransactionView() {
   const panel = document.getElementById('qc-final-success');
   if (panel) panel.hidden = true;
   if (qcForm) qcForm.hidden = false;
+  // Defensive reset: a new transaction must never inherit the previous DO/PL/remarks.
+  resetQCFormInputsAndGallery_();
   setQCSubmitBusy(false, 'SIMPAN TRANSAKSI');
-  if (qcProgressElement) {
-    qcProgressElement.textContent = '';
-    qcProgressElement.style.display = 'none';
-  }
+  updateQCSubmitAvailability().catch(error => console.warn('[SANY QC] New form state refresh deferred:', error));
   document.getElementById('do-number')?.focus();
 }
 
