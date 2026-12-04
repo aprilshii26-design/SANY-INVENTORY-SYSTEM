@@ -1,8 +1,8 @@
-/* SANY Inventory PWA service worker v1.0.4 — QC format trace hotfix */
+/* SANY Inventory PWA service worker v2.0.0 — QC auto relay + IndexedDB */
 'use strict';
 
 const CACHE_PREFIX = 'sany-inventory-shell-';
-const CACHE_NAME = CACHE_PREFIX + '1.0.4';
+const CACHE_NAME = CACHE_PREFIX + '2.0.0';
 
 function appUrl(path) {
   return new URL(path, self.registration.scope).toString();
