@@ -1,8 +1,8 @@
-/* SANY Inventory PWA service worker v2.0.4 — faster QC finalization */
+/* SANY Inventory PWA service worker v2.0.6 — dynamic immediate upload workers */
 'use strict';
 
 const CACHE_PREFIX = 'sany-inventory-shell-';
-const CACHE_NAME = CACHE_PREFIX + '2.0.4';
+const CACHE_NAME = CACHE_PREFIX + '2.0.6';
 
 function appUrl(path) {
   return new URL(path, self.registration.scope).toString();
