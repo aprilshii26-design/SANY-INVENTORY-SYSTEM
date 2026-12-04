@@ -72,6 +72,17 @@
           <span class="sany-menu-arrow" aria-hidden="true">›</span>
         </button>
       </section>
+
+      <section id="dashboard-qc-open-panel" class="qc-open-transactions-panel dashboard-qc-open-panel" aria-label="Transaksi QC belum selesai" hidden>
+        <div class="dashboard-qc-open-heading">
+          <div class="dashboard-qc-open-title">
+            <h3>Transaksi Belum Selesai</h3>
+            <span id="qc-open-transactions-count" class="qc-open-count" aria-label="Jumlah transaksi belum selesai">0</span>
+          </div>
+          <button class="button button-outline" id="qc-refresh-transactions" type="button">REFRESH</button>
+        </div>
+        <div id="qc-open-transactions-list" aria-live="polite"></div>
+      </section>
     </section>
 
     <section id="qc-view" class="view" hidden>
@@ -80,16 +91,7 @@
 
         <div class="welcome compact">
           <h2>QC Documentation</h2>
-          <p>Input DO Number dan dokumentasi foto QC. Setiap foto langsung diantrekan dan diunggah otomatis; tombol SIMPAN hanya untuk finalisasi.</p>
         </div>
-
-        <section class="qc-open-transactions-panel" aria-label="Transaksi QC belum selesai">
-          <div class="photo-title-row">
-            <label class="field-label">TRANSAKSI BELUM SELESAI</label>
-            <button class="button button-outline" id="qc-refresh-transactions" type="button">REFRESH</button>
-          </div>
-          <div id="qc-open-transactions-list"><p class="field-help">Login untuk melihat transaksi OPEN / STALE.</p></div>
-        </section>
 
         <form id="qc-form">
           <div class="field-group">
@@ -107,7 +109,6 @@
           <div class="section-divider"></div>
           <div class="documentation-heading">
             <h3>Dokumentasi QC</h3>
-            <p>Ambil foto menggunakan kamera HP/PDA atau upload file. Foto langsung disimpan sementara di perangkat dan mulai diunggah otomatis setelah DO Number tersedia.</p>
           </div>
 
           <section class="photo-section">
@@ -145,10 +146,20 @@
             <textarea id="remarks" name="remarks" rows="3" placeholder="Keterangan tambahan (opsional)"></textarea>
           </div>
 
-          <div class="notice">QC Transaction ID dibuat otomatis saat upload foto dimulai. Foto Picking List tetap wajib (maksimal 10), foto Item / Part wajib. DO duplikat diperbolehkan.</div>
           <button class="button button-primary submit-button" type="submit">SIMPAN TRANSAKSI</button>
-          <p id="form-status" class="implementation-note" role="status">Foto akan diunggah otomatis setelah dipilih. SIMPAN TRANSAKSI digunakan untuk finalisasi.</p>
         </form>
+
+        <section id="qc-final-success" class="qc-final-success" aria-live="polite" hidden>
+          <div class="qc-final-success-icon" aria-hidden="true">✓</div>
+          <h3>Transaksi Berhasil!</h3>
+          <p>Dokumentasi QC berhasil disimpan.</p>
+          <div class="qc-final-success-details">
+            <div><span>QC TRANSACTION ID</span><strong id="qc-final-success-id">—</strong></div>
+            <div><span>JUMLAH FOTO</span><strong id="qc-final-success-count">0 foto</strong></div>
+            <div><span>STATUS</span><strong class="qc-finalized-label">FINALIZED</strong></div>
+          </div>
+          <button id="qc-new-transaction-btn" class="button button-primary" type="button">BUAT TRANSAKSI BARU</button>
+        </section>
       </section>
     </section>
   </main>
