@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 2.0.3 — Faster finalization + retry status reconciliation
+ * Version 2.0.6 — Dynamic immediate upload workers; original photo bytes preserved
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -624,6 +624,16 @@ let pendingQCTransaction = null;
 let qcLocalDraftPromise = null;
 let qcCreatePromise = null;
 let qcUploadRunnerPromise = null;
+// Dynamic unified upload scheduler. New photos join the live worker pool
+// immediately; an available slot does not wait for the original selection group.
+const qcDynamicUploadQueue = [];
+const qcDynamicQueuedIds = new Set();
+const qcDynamicInFlightIds = new Set();
+const qcDynamicQueueWaiters = new Set();
+let qcDynamicQueueVersion = 0;
+let qcDynamicActiveWorkers = 0;
+let qcDynamicQueueStats = null;
+const QC_QUEUE_IDLE_GRACE_MS = 500;
 let qcSubmitting = false;
 let qcDBPromise = null;
 let qcProgressElement = null;
@@ -649,6 +659,12 @@ function resetQCInMemoryState() {
   qcLocalDraftPromise = null;
   qcCreatePromise = null;
   qcUploadRunnerPromise = null;
+  qcDynamicUploadQueue.length = 0;
+  qcDynamicQueuedIds.clear();
+  qcDynamicInFlightIds.clear();
+  qcDynamicActiveWorkers = 0;
+  qcDynamicQueueStats = null;
+  signalQCUploadQueueChange();
   lockQCTransactionFields(false);
 }
 
@@ -763,6 +779,46 @@ function setQCSubmitBusy(busy, label) {
   } else {
     qcSubmitButton.removeAttribute('aria-busy');
     qcSubmitButton.textContent = label || 'SIMPAN TRANSAKSI';
+  }
+}
+
+async function updateQCSubmitAvailability() {
+  if (!qcForm || qcSubmitting) return;
+  if (!qcSubmitButton && qcForm) qcSubmitButton = qcForm.querySelector('button[type="submit"], input[type="submit"]');
+  if (!qcSubmitButton) return;
+
+  if (!currentLocalDraft) {
+    qcSubmitButton.disabled = false;
+    qcSubmitButton.classList.remove('is-busy');
+    qcSubmitButton.removeAttribute('aria-busy');
+    qcSubmitButton.textContent = 'SIMPAN TRANSAKSI';
+    return;
+  }
+
+  const records = await getPhotosForCurrentDraft().catch(() => []);
+  const failed = records.filter(record => record.status === 'FAILED' && record.blob && record.blob.size);
+  const needsReselect = records.filter(record => record.status === 'NEEDS_RESELECT' ||
+    (record.status === 'FAILED' && (!record.blob || !record.blob.size)));
+  const pending = records.filter(record => ['WAITING_FOR_DO', 'QUEUED', 'UPLOADING'].includes(record.status));
+
+  qcSubmitButton.classList.remove('is-busy');
+  qcSubmitButton.removeAttribute('aria-busy');
+
+  if (pending.length) {
+    qcSubmitButton.disabled = true;
+    const waitingForDo = pending.some(record => record.status === 'WAITING_FOR_DO');
+    qcSubmitButton.textContent = waitingForDo && !getQCFormValues().doNumber
+      ? 'ISI DO NUMBER'
+      : `MENUNGGU ${pending.length} FOTO`;
+  } else if (needsReselect.length) {
+    qcSubmitButton.disabled = true;
+    qcSubmitButton.textContent = `PILIH ULANG ${needsReselect.length} FOTO`;
+  } else if (failed.length) {
+    qcSubmitButton.disabled = false;
+    qcSubmitButton.textContent = `ULANGI ${failed.length} FOTO GAGAL`;
+  } else {
+    qcSubmitButton.disabled = false;
+    qcSubmitButton.textContent = 'SIMPAN TRANSAKSI';
   }
 }
 
@@ -899,10 +955,10 @@ async function ensureRemoteQCTransaction() {
 
 function getQCStatusLabel(status) {
   const labels = {
-    WAITING_FOR_DO: 'MENUNGGU DO', QUEUED: 'ANTRE', UPLOADING: 'UPLOAD',
+    WAITING_FOR_DO: 'MENUNGGU DO', QUEUED: 'SIAP DIUNGGAH', UPLOADING: 'MENGUNGGAH',
     REGISTERED: 'TERSIMPAN', FAILED: 'GAGAL', NEEDS_RESELECT: 'PILIH ULANG'
   };
-  return labels[status] || status || 'ANTRE';
+  return labels[status] || status || 'SIAP DIUNGGAH';
 }
 
 async function getPhotosForCurrentDraft() {
@@ -917,10 +973,16 @@ async function renderPhotos(kind) {
   if (!count || !previews) return;
   const records = await getPhotosForCurrentDraft().catch(() => []);
   const byId = new Map(records.map(r => [r.photoId, r]));
-  const uploaded = records.filter(r => r.kind === kind && r.status === 'REGISTERED').length;
-  count.textContent = kind === 'picking'
-    ? `${files.length}/${MAX_PICKING_PHOTOS} foto · ${uploaded} tersimpan di Drive`
-    : `${files.length} foto · ${uploaded} tersimpan di Drive`;
+  const kindRecords = records.filter(r => r.kind === kind);
+  const uploaded = kindRecords.filter(r => r.status === 'REGISTERED').length;
+  const uploading = kindRecords.filter(r => r.status === 'UPLOADING').length;
+  const queued = kindRecords.filter(r => ['QUEUED', 'WAITING_FOR_DO'].includes(r.status)).length;
+  const failed = kindRecords.filter(r => ['FAILED', 'NEEDS_RESELECT'].includes(r.status)).length;
+  const statusParts = [`${uploaded} tersimpan`];
+  if (uploading) statusParts.push(`${uploading} mengunggah`);
+  if (queued) statusParts.push(`${queued} siap diunggah`);
+  if (failed) statusParts.push(`${failed} perlu tindakan`);
+  count.textContent = `${files.length}${kind === 'picking' ? `/${MAX_PICKING_PHOTOS}` : ''} foto · ${statusParts.join(' · ')}`;
   previews.replaceChildren();
 
   files.forEach((file, index) => {
@@ -957,7 +1019,7 @@ async function renderPhotos(kind) {
       releaseQCPreviewUrl(file);
       photoState[kind] = photoState[kind].filter(f => getPhotoId(f) !== photoId);
       renderPhotos(kind);
-      setQCProgress('Foto dihapus dari antrean lokal.', 'info');
+      setQCProgress('Foto dihapus dari daftar dokumentasi lokal.', 'info');
     });
     item.append(status, removeButton, name);
     previews.append(item);
@@ -1058,13 +1120,14 @@ async function addPhotos(kind, fileList) {
     draft.lastActivityAt = new Date().toISOString();
     await qcDBPut('transactions', draft);
     await renderPhotos(kind);
+    await updateQCSubmitAvailability();
 
     if (errors.length) setQCProgress(errors.join('\n'), 'warning');
     if (!getQCFormValues().doNumber) {
       setQCProgress('Foto tersimpan sementara di perangkat. Isi DO Number untuk memulai upload otomatis.', 'warning');
       return;
     }
-    setQCProgress(`${valid.length} foto masuk antrean. Menyiapkan transaksi dan upload otomatis...`, 'info');
+    setQCProgress(`${valid.length} foto ditambahkan. Upload otomatis sedang dimulai...`, 'info');
     await startQCUploadPipeline(false);
     const remaining = (await getPhotosForCurrentDraft()).some(r => r.status === 'QUEUED' && r.blob && r.blob.size);
     if (remaining && !qcUploadRunnerPromise) await startQCUploadPipeline(false);
@@ -1119,12 +1182,13 @@ function fileToDataUrl(fileOrBlob) {
 }
 
 async function uploadOneQCPhoto(record) {
+  const photoStartedAt = performance.now();
   if (!record.blob || !record.blob.size) {
     record.status = 'NEEDS_RESELECT';
     record.error = 'File asli tidak tersedia di perangkat ini. Pilih ulang foto.';
     record.updatedAt = new Date().toISOString();
     await qcDBPut('photos', record);
-    return { ok: false, message: record.error };
+    return { ok: false, message: record.error, durationMs: Math.round(performance.now() - photoStartedAt) };
   }
   record.status = 'UPLOADING';
   record.updatedAt = new Date().toISOString();
@@ -1167,7 +1231,7 @@ async function uploadOneQCPhoto(record) {
     currentLocalDraft.lastActivityAt = new Date().toISOString();
     await qcDBPut('transactions', currentLocalDraft);
     scheduleQCPhotoRender(record.kind);
-    return { ok: true, photoId: record.photoId, fileId: record.fileId };
+    return { ok: true, photoId: record.photoId, fileId: record.fileId, durationMs: Math.round(performance.now() - photoStartedAt), clientTransport: response.__clientTransport || null };
   } catch (error) {
     record.status = 'FAILED';
     record.error = String(error.message || error).slice(0, 400);
@@ -1175,132 +1239,235 @@ async function uploadOneQCPhoto(record) {
     await qcDBPut('photos', record);
     scheduleQCPhotoRender(record.kind);
     console.error('[SANY QC] Photo upload failed:', record.photoId, error);
-    return { ok: false, photoId: record.photoId, message: record.error };
+    return { ok: false, photoId: record.photoId, message: record.error, durationMs: Math.round(performance.now() - photoStartedAt) };
   }
 }
 
-async function runQCUploadWorkers(records) {
-  const queueStartedAt = performance.now();
-  let nextIndex = 0;
-  let succeeded = 0;
-  let failed = 0;
-  const errors = [];
-  const workers = Array.from({ length: Math.min(QC_DRIVE_CONCURRENCY_DEFAULT, records.length) }, async () => {
-    while (true) {
-      const index = nextIndex++;
-      if (index >= records.length) return;
-      const result = await uploadOneQCPhoto(records[index]);
-      if (result.ok) succeeded++;
-      else {
-        failed++;
-        errors.push(`${records[index].fileName}: ${result.message || 'Upload gagal.'}`);
-      }
-      setQCProgress(
-        `QC ${currentLocalDraft.qcTransactionId}\nUpload otomatis: ${succeeded + failed}/${records.length} foto diproses pada antrean ini\nBerhasil: ${succeeded} · Gagal: ${failed}\nParalel maksimum: ${QC_DRIVE_CONCURRENCY_DEFAULT}`,
-        failed ? 'warning' : 'info'
-      );
-    }
+function signalQCUploadQueueChange() {
+  qcDynamicQueueVersion++;
+  const waiters = Array.from(qcDynamicQueueWaiters);
+  qcDynamicQueueWaiters.clear();
+  waiters.forEach(wake => wake());
+}
+
+function waitForQCUploadQueueChange(timeoutMs) {
+  return new Promise(resolve => {
+    let timer = null;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      qcDynamicQueueWaiters.delete(finish);
+      if (timer) window.clearTimeout(timer);
+      resolve();
+    };
+    qcDynamicQueueWaiters.add(finish);
+    timer = window.setTimeout(finish, Math.max(50, Number(timeoutMs) || 300));
   });
-  await Promise.all(workers);
+}
+
+function enqueueQCUploadRecord(record) {
+  if (!record || !record.photoId || !record.blob || !record.blob.size) return false;
+  if (record.status !== 'QUEUED') return false;
+  if (qcDynamicQueuedIds.has(record.photoId) || qcDynamicInFlightIds.has(record.photoId)) return false;
+  qcDynamicQueuedIds.add(record.photoId);
+  qcDynamicUploadQueue.push(record);
+  signalQCUploadQueueChange();
+  return true;
+}
+
+async function runQCUploadWorkers() {
+  const queueStartedAt = performance.now();
+  const stats = {
+    photoCount: 0,
+    succeeded: 0,
+    failed: 0,
+    totalBytes: 0,
+    maxConcurrent: 0,
+    totalPhotoDurationMs: 0,
+    totalClientApiMs: 0,
+    totalSubmitToMessageMs: 0,
+    errors: []
+  };
+  qcDynamicQueueStats = stats;
+
+  async function workerLoop(workerIndex) {
+    while (true) {
+      let record = null;
+      while (qcDynamicUploadQueue.length && !record) {
+        const candidate = qcDynamicUploadQueue.shift();
+        if (!candidate) continue;
+        qcDynamicQueuedIds.delete(candidate.photoId);
+        if (qcDynamicInFlightIds.has(candidate.photoId)) continue;
+        qcDynamicInFlightIds.add(candidate.photoId);
+        record = candidate;
+      }
+
+      if (record) {
+        qcDynamicActiveWorkers++;
+        stats.photoCount++;
+        stats.totalBytes += Number(record.fileSize || record.blob.size || 0);
+        stats.maxConcurrent = Math.max(stats.maxConcurrent, qcDynamicActiveWorkers);
+        signalQCUploadQueueChange();
+
+        let result;
+        try {
+          result = await uploadOneQCPhoto(record);
+        } catch (error) {
+          result = { ok: false, photoId: record.photoId, message: String(error.message || error) };
+        } finally {
+          qcDynamicActiveWorkers = Math.max(0, qcDynamicActiveWorkers - 1);
+          qcDynamicInFlightIds.delete(record.photoId);
+          signalQCUploadQueueChange();
+        }
+
+        stats.totalPhotoDurationMs += Number(result.durationMs || 0);
+        if (result.ok) {
+          stats.succeeded++;
+          const transport = result.clientTransport || {};
+          stats.totalClientApiMs += Number(transport.totalMs || 0);
+          stats.totalSubmitToMessageMs += Number(transport.submitToMessageMs || 0);
+        } else {
+          stats.failed++;
+          stats.errors.push(`${record.fileName}: ${result.message || 'Upload gagal.'}`);
+        }
+
+        setQCProgress(
+          `Upload otomatis berjalan · ${stats.succeeded} tersimpan · ${qcDynamicActiveWorkers} sedang diproses · ${stats.failed} gagal`,
+          stats.failed ? 'warning' : 'info'
+        );
+        signalQCUploadQueueChange();
+        continue;
+      }
+
+      // Workers remain available briefly so photos selected during active uploads
+      // can immediately use a free slot instead of waiting for a selection group.
+      const observedVersion = qcDynamicQueueVersion;
+      if (qcDynamicActiveWorkers === 0) {
+        await waitForQCUploadQueueChange(QC_QUEUE_IDLE_GRACE_MS);
+        if (!qcDynamicUploadQueue.length && qcDynamicActiveWorkers === 0 &&
+            qcDynamicQueueVersion === observedVersion) return;
+      } else {
+        await waitForQCUploadQueueChange(300);
+      }
+    }
+  }
+
+  // Keep a fixed ceiling of eight workers. Idle workers do not issue network
+  // requests; they only wait for new IndexedDB records to be signalled.
+  await Promise.all(Array.from({ length: QC_DRIVE_CONCURRENCY_DEFAULT }, (_, index) => workerLoop(index)));
+
   const durationMs = Math.round(performance.now() - queueStartedAt);
   console.info('[SANY QC] Upload queue completed', {
-    photoCount: records.length, succeeded, failed, concurrency: QC_DRIVE_CONCURRENCY_DEFAULT,
-    durationMs, averageMsPerPhoto: records.length ? Math.round(durationMs / records.length) : 0
+    queueModel: 'CONTINUOUS_DYNAMIC',
+    photoCount: stats.photoCount,
+    succeeded: stats.succeeded,
+    failed: stats.failed,
+    concurrencyLimit: QC_DRIVE_CONCURRENCY_DEFAULT,
+    maxConcurrentObserved: stats.maxConcurrent,
+    durationMs,
+    totalBytes: stats.totalBytes,
+    averageQueueMsPerPhoto: stats.photoCount ? Math.round(durationMs / stats.photoCount) : 0,
+    averagePhotoDurationMs: stats.photoCount ? Math.round(stats.totalPhotoDurationMs / stats.photoCount) : 0,
+    averageClientApiMs: stats.succeeded ? Math.round(stats.totalClientApiMs / stats.succeeded) : 0,
+    averageSubmitToMessageMs: stats.succeeded ? Math.round(stats.totalSubmitToMessageMs / stats.succeeded) : 0,
+    errors: stats.errors
   });
+  qcDynamicQueueStats = null;
   await Promise.all(['picking', 'part'].map(kind => renderPhotos(kind).catch(() => {})));
-  return { succeeded, failed, errors, durationMs }; 
+  await updateQCSubmitAvailability();
+  return { succeeded: stats.succeeded, failed: stats.failed, errors: stats.errors, durationMs, totalBytes: stats.totalBytes };
 }
 
 async function startQCUploadPipeline(retryFailed) {
   if (!currentLocalDraft || !inventoryUser) return;
   const values = getQCFormValues();
   if (!values.doNumber) {
-    setQCProgress('Foto tersimpan sementara di IndexedDB. Isi DO Number untuk mulai upload otomatis.', 'warning');
+    setQCProgress('Foto tersimpan sementara di perangkat. Isi DO Number untuk mulai upload otomatis.', 'warning');
+    await updateQCSubmitAvailability();
     return;
   }
-  if (qcUploadRunnerPromise) return qcUploadRunnerPromise;
 
-  qcUploadRunnerPromise = (async () => {
-    try {
-      await ensureRemoteQCTransaction();
-      const currentValues = getQCFormValues();
-      if (currentValues.doNumber !== currentLocalDraft.doNumber || currentValues.pickingList !== currentLocalDraft.pickingList) {
-        throw new Error('DO Number/Picking List berbeda dari transaksi yang sedang berjalan. Selesaikan transaksi ini terlebih dahulu.');
-      }
-      const all = await getPhotosForCurrentDraft();
-      for (const record of all) {
-        if (record.status === 'WAITING_FOR_DO') {
-          record.status = 'QUEUED';
-          await qcDBPut('photos', record);
-        }
-        if (retryFailed && ['FAILED', 'NEEDS_RESELECT'].includes(record.status) && record.blob && record.blob.size) {
-          record.status = 'QUEUED';
-          record.error = '';
-          await qcDBPut('photos', record);
-        }
-        if (record.status === 'UPLOADING') {
-          record.status = record.blob && record.blob.size ? 'QUEUED' : 'NEEDS_RESELECT';
-          await qcDBPut('photos', record);
-        }
-      }
-      const queued = (await getPhotosForCurrentDraft()).filter(r => (r.status === 'QUEUED' || (retryFailed && r.status === 'FAILED')) && r.blob && r.blob.size);
-      if (!queued.length) {
-        const current = await getPhotosForCurrentDraft();
-        const done = current.filter(r => r.status === 'REGISTERED').length;
-        if (done) setQCProgress(`${done} foto sudah tersimpan di Google Drive. Tombol SIMPAN TRANSAKSI digunakan untuk finalisasi.`, 'success');
-        return { succeeded: 0, failed: 0, errors: [] };
-      }
-      queued.forEach(r => { r.status = 'QUEUED'; });
-      await Promise.all(queued.map(qcDBPut.bind(null, 'photos')));
-      setQCProgress(`Upload otomatis dimulai untuk ${queued.length} foto.`, 'info');
-      const result = await runQCUploadWorkers(queued);
-      const allAfter = await getPhotosForCurrentDraft();
-      const uploadedCount = allAfter.filter(r => r.status === 'REGISTERED').length;
-      const failedCount = allAfter.filter(r => ['FAILED', 'NEEDS_RESELECT'].includes(r.status)).length;
-      if (failedCount) {
-        setQCProgress(`QC ${currentLocalDraft.qcTransactionId}\n${uploadedCount} foto sudah tersimpan. ${failedCount} foto perlu diperiksa atau diulang.`, 'warning');
-      } else {
-        setQCProgress(`QC ${currentLocalDraft.qcTransactionId}\n${uploadedCount} foto sudah tersimpan di Drive.\nSilakan lanjutkan dokumentasi; SIMPAN TRANSAKSI hanya untuk finalisasi.`, 'success');
-      }
-      await refreshQCTransactionList();
-      return result;
-    } catch (error) {
-      setQCProgress('Upload otomatis belum dapat dilanjutkan: ' + (error.message || error), 'error');
-      throw error;
+  // Every call scans IndexedDB before checking the active runner. That lets new
+  // photos join a pool that is already running instead of waiting for a new group.
+  await ensureRemoteQCTransaction();
+  const currentValues = getQCFormValues();
+  if (currentValues.doNumber !== currentLocalDraft.doNumber || currentValues.pickingList !== currentLocalDraft.pickingList) {
+    throw new Error('DO Number/Picking List berbeda dari transaksi yang sedang berjalan. Selesaikan transaksi ini terlebih dahulu.');
+  }
+
+  const all = await getPhotosForCurrentDraft();
+  for (const record of all) {
+    let changed = false;
+    if (record.status === 'WAITING_FOR_DO') {
+      record.status = 'QUEUED';
+      changed = true;
+    } else if (record.status === 'UPLOADING' && !qcDynamicInFlightIds.has(record.photoId)) {
+      // A UPLOADING status without a live worker means the previous page/session
+      // stopped before completing. Reuse the same Photo ID and recover safely.
+      record.status = record.blob && record.blob.size ? 'QUEUED' : 'NEEDS_RESELECT';
+      changed = true;
+    } else if (retryFailed && ['FAILED', 'NEEDS_RESELECT'].includes(record.status) &&
+               record.blob && record.blob.size) {
+      record.status = 'QUEUED';
+      record.error = '';
+      changed = true;
     }
-  })();
+    if (changed) await qcDBPut('photos', record);
+    if (record.status === 'QUEUED') enqueueQCUploadRecord(record);
+  }
 
-  try { return await qcUploadRunnerPromise; }
-  finally { qcUploadRunnerPromise = null; }
-}
+  // New selections may have joined the active dynamic pool during the scan.
+  if (qcUploadRunnerPromise) {
+    signalQCUploadQueueChange();
+    return qcUploadRunnerPromise;
+  }
 
-async function clearLocalQCDraft(localDraftId) {
-  const photos = await qcDBGetAllByIndex('photos', 'localDraftId', localDraftId);
-  for (const record of photos) await qcDBDelete('photos', record.photoId);
-  await qcDBDelete('transactions', localDraftId);
-}
+  if (!qcDynamicUploadQueue.length) {
+    const after = await getPhotosForCurrentDraft();
+    const uploadedCount = after.filter(record => record.status === 'REGISTERED').length;
+    const failedCount = after.filter(record => ['FAILED', 'NEEDS_RESELECT'].includes(record.status)).length;
+    if (failedCount) setQCProgress(`${uploadedCount} foto tersimpan. ${failedCount} foto memerlukan tindakan.`, 'warning');
+    else if (uploadedCount) setQCProgress(`${uploadedCount} foto sudah tersimpan di Drive. Transaksi siap difinalisasi.`, 'success');
+    await updateQCSubmitAvailability();
+    await refreshQCTransactionList();
+    return { succeeded: 0, failed: failedCount, errors: [] };
+  }
 
-async function clearCompletedQCForm() {
-  if (currentLocalDraft) await clearLocalQCDraft(currentLocalDraft.localDraftId);
-  photoState.picking.forEach(releaseQCPreviewUrl);
-  photoState.part.forEach(releaseQCPreviewUrl);
-  photoState.picking = [];
-  photoState.part = [];
-  uploadedPhotoIds.clear();
-  currentLocalDraft = null;
-  pendingQCTransaction = null;
-  lockQCTransactionFields(false);
-  ['do-number', 'picking-list', 'remarks'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.value = '';
-  });
-  ['picking-camera', 'picking-upload', 'part-camera', 'part-upload'].forEach(id => {
-    const input = document.getElementById(id);
-    if (input) input.value = '';
-  });
-  await renderPhotos('picking');
-  await renderPhotos('part');
-  await refreshQCTransactionList();
+  qcUploadRunnerPromise = runQCUploadWorkers();
+  try {
+    const result = await qcUploadRunnerPromise;
+    const allAfter = await getPhotosForCurrentDraft();
+    const uploadedCount = allAfter.filter(record => record.status === 'REGISTERED').length;
+    const failedCount = allAfter.filter(record => ['FAILED', 'NEEDS_RESELECT'].includes(record.status)).length;
+    const pendingCount = allAfter.filter(record => ['QUEUED', 'UPLOADING', 'WAITING_FOR_DO'].includes(record.status)).length;
+
+    if (failedCount) {
+      setQCProgress(`${uploadedCount} foto sudah tersimpan. ${failedCount} foto gagal diunggah. Gunakan ULANGI FOTO GAGAL hanya untuk foto yang gagal.`, 'warning');
+    } else if (pendingCount) {
+      setQCProgress(`${uploadedCount} foto tersimpan. ${pendingCount} foto sedang menunggu slot upload.`, 'info');
+    } else if (uploadedCount) {
+      setQCProgress(`${uploadedCount} foto sudah tersimpan di Drive. Transaksi siap difinalisasi.`, 'success');
+    }
+    await updateQCSubmitAvailability();
+    await refreshQCTransactionList();
+    return result;
+  } catch (error) {
+    setQCProgress('Upload otomatis belum dapat dilanjutkan: ' + (error.message || error), 'error');
+    throw error;
+  } finally {
+    qcUploadRunnerPromise = null;
+    // Close the narrow race where a photo is added just as the idle workers exit.
+    const leftovers = (await getPhotosForCurrentDraft().catch(() => []))
+      .filter(record => record.status === 'QUEUED' && record.blob && record.blob.size);
+    leftovers.forEach(enqueueQCUploadRecord);
+    if (leftovers.length && getQCFormValues().doNumber) {
+      window.setTimeout(() => startQCUploadPipeline(false).catch(error => {
+        console.error('[SANY QC] Deferred queue restart failed:', error);
+      }), 0);
+    }
+    await updateQCSubmitAvailability();
+  }
 }
 
 async function submitQCForm(event) {
@@ -1340,14 +1507,43 @@ async function submitQCForm(event) {
     await updateLocalDraftFromForm();
     if (!currentLocalDraft) throw new Error('Draft transaksi tidak ditemukan. Pilih foto terlebih dahulu.');
 
-    // Recover queued/failed photo uploads before finalization.
-    await startQCUploadPipeline(true);
+    const readiness = await getPhotosForCurrentDraft();
+    const pendingBeforeFinalize = readiness.filter(photo => ['WAITING_FOR_DO', 'QUEUED', 'UPLOADING'].includes(photo.status));
+    const failedBeforeFinalize = readiness.filter(photo => photo.status === 'FAILED' && photo.blob && photo.blob.size);
+    const reselectBeforeFinalize = readiness.filter(photo => photo.status === 'NEEDS_RESELECT' ||
+      (photo.status === 'FAILED' && (!photo.blob || !photo.blob.size)));
+
+    // A Save click never doubles as an upload/retry command. Pending photos keep
+    // Save disabled; actual failed photos get one explicit retry-only action.
+    if (pendingBeforeFinalize.length) {
+      setQCProgress(`${pendingBeforeFinalize.length} foto masih diunggah. Tunggu sampai seluruh foto berstatus TERSIMPAN sebelum finalisasi.`, 'info');
+      return;
+    }
+    if (failedBeforeFinalize.length) {
+      retryLabel = `ULANGI ${failedBeforeFinalize.length} FOTO GAGAL`;
+      setQCSubmitBusy(true, 'MENGULANGI UPLOAD...');
+      setQCProgress(`Mengulang upload untuk ${failedBeforeFinalize.length} foto yang gagal. Foto yang sudah tersimpan tidak akan diunggah ulang.`, 'info');
+      try {
+        await startQCUploadPipeline(true);
+      } catch (retryError) {
+        console.error('[SANY QC] Photo retry failed:', retryError);
+      }
+      const retryResult = await getPhotosForCurrentDraft();
+      const stillFailed = retryResult.filter(photo => ['FAILED', 'NEEDS_RESELECT'].includes(photo.status)).length;
+      setQCProgress(stillFailed
+        ? `${stillFailed} foto masih memerlukan tindakan. Foto yang sudah tersimpan tetap aman.`
+        : 'Seluruh foto sudah tersimpan. Tekan SIMPAN TRANSAKSI untuk finalisasi.',
+        stillFailed ? 'warning' : 'success');
+      return;
+    }
+    if (reselectBeforeFinalize.length) {
+      retryLabel = `PILIH ULANG ${reselectBeforeFinalize.length} FOTO`;
+      throw new Error(`${reselectBeforeFinalize.length} foto tidak tersedia di perangkat. Pilih ulang foto tersebut melalui tombol AMBIL FOTO atau UPLOAD FILE.`);
+    }
+
     const photos = await getPhotosForCurrentDraft();
     const notReady = photos.filter(p => p.status !== 'REGISTERED');
-    if (notReady.length) {
-      retryLabel = 'PERIKSA & ULANGI FOTO';
-      throw new Error(`${notReady.length} foto belum siap. Foto yang sudah berhasil tidak perlu diunggah ulang.`);
-    }
+    if (notReady.length) throw new Error(`${notReady.length} foto belum siap. Tunggu upload selesai sebelum finalisasi.`);
 
     const picking = photos.filter(p => p.photoType === 'PICKING_LIST').length;
     const part = photos.filter(p => p.photoType === 'PART').length;
@@ -1424,18 +1620,28 @@ async function submitQCForm(event) {
     } else {
       let localPhotos = [];
       try { localPhotos = await getPhotosForCurrentDraft(); } catch (_) {}
-      const pendingPhotos = localPhotos.filter(photo => photo.status !== 'REGISTERED');
+      const failedPhotos = localPhotos.filter(photo => photo.status === 'FAILED' && photo.blob && photo.blob.size);
+      const missingPhotos = localPhotos.filter(photo => photo.status === 'NEEDS_RESELECT' ||
+        (photo.status === 'FAILED' && (!photo.blob || !photo.blob.size)));
+      const pendingPhotos = localPhotos.filter(photo => ['QUEUED', 'UPLOADING', 'WAITING_FOR_DO'].includes(photo.status));
       const hasPendingUploads = pendingPhotos.length > 0 || remotePendingCount > 0;
-      retryLabel = hasPendingUploads ? 'PERIKSA & ULANGI FOTO' : 'COBA FINALISASI LAGI';
+      retryLabel = failedPhotos.length ? `ULANGI ${failedPhotos.length} FOTO GAGAL`
+        : missingPhotos.length ? `PILIH ULANG ${missingPhotos.length} FOTO`
+        : 'COBA FINALISASI LAGI';
 
       const detail = remoteStatus
         ? `Status server saat ini: ${remoteStatus}. `
         : 'Status akhir belum dapat dikonfirmasi ke server. ';
       const safeMessage = error && error.message ? error.message : 'Terjadi gangguan komunikasi.';
-      setQCProgress(
-        `${detail}${safeMessage}\nFoto yang sudah tersimpan di Drive tetap aman. ${hasPendingUploads ? 'Periksa foto yang belum selesai; foto yang sudah berhasil tidak perlu diunggah ulang.' : 'Tekan COBA FINALISASI LAGI untuk melanjutkan transaksi yang sama; foto tidak akan diunggah ulang.'}`,
-        'error'
-      );
+      const nextAction = hasPendingUploads
+        ? 'Tunggu upload foto yang masih berjalan. Tombol SIMPAN akan aktif setelah seluruh foto tersimpan.'
+        : failedPhotos.length
+          ? 'Gunakan ULANGI FOTO GAGAL untuk mengulang hanya foto yang gagal; setelah berhasil, tekan SIMPAN TRANSAKSI.'
+          : missingPhotos.length
+            ? 'Pilih ulang foto yang tidak tersedia melalui AMBIL FOTO atau UPLOAD FILE.'
+            : 'Tekan COBA FINALISASI LAGI untuk melanjutkan transaksi yang sama; foto tidak akan diunggah ulang.';
+      setQCProgress(`${detail}${safeMessage}\nFoto yang sudah tersimpan di Drive tetap aman. ${nextAction}`,
+        hasPendingUploads ? 'info' : 'error');
     }
   } finally {
     if (finalizationTimer) {
@@ -1443,7 +1649,10 @@ async function submitQCForm(event) {
       finalizationTimer = null;
     }
     qcSubmitting = false;
-    if (!finalized) setQCSubmitBusy(false, retryLabel);
+    if (!finalized) {
+      setQCSubmitBusy(false, retryLabel);
+      await updateQCSubmitAvailability();
+    }
     await renderPhotos('picking');
     await renderPhotos('part');
   }
@@ -1568,7 +1777,7 @@ async function loadQCTransaction(qcId) {
   if (currentLocalDraft && currentLocalDraft.qcTransactionId && currentLocalDraft.qcTransactionId !== qcId) {
     const currentPhotos = await getPhotosForCurrentDraft();
     if (currentPhotos.some(p => !['REGISTERED'].includes(p.status))) {
-      throw new Error('Selesaikan atau simpan antrean transaksi yang sedang aktif sebelum membuka transaksi lain.');
+      throw new Error('Selesaikan atau finalisasi transaksi QC yang sedang aktif sebelum membuka transaksi lain.');
     }
   }
   const response = await callInventoryApi('GET_QC_TRANSACTION_STATUS', { qcTransactionId: qcId });
@@ -1819,5 +2028,5 @@ openQCQueueDB().then(() => requestQCPersistentStorage()).catch(error => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC AUTO RELAY 2.0.3'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC AUTO RELAY 2.0.5'
 );
