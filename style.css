@@ -434,3 +434,20 @@ footer.sany-footer {
 [data-qc-drive-concurrency-control] {
   display: none !important;
 }
+
+
+/* QC v2.0.0 — recoverable open transaction list */
+.qc-open-transactions-panel {
+  margin: 0 0 18px;
+  padding: 12px;
+  border: 1px solid #e0e3e7;
+  border-radius: 12px;
+  background: #fafbfc;
+}
+.qc-open-transaction-card {
+  border: 1px solid #dfe3e8;
+  border-radius: 9px;
+  padding: 10px;
+  margin: 8px 0;
+  background: #fff;
+}
