@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 2.0.0 — Automatic single-photo relay + IndexedDB recovery
+ * Version 2.0.2 — Dashboard pending transactions + focused QC form
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -76,7 +76,7 @@ function openView(viewId) {
   }
 
   showView(viewId);
-  if (viewId === 'qc-view') refreshQCTransactionList().catch(() => {});
+  if (viewId === 'dashboard-view') refreshQCTransactionList().catch(() => {});
 }
 
 function showView(viewId) {
@@ -395,6 +395,7 @@ async function authorizeFirebaseUser(firebaseUser) {
     showView('dashboard-view');
     try { await restoreQCSessionForCurrentUser(); }
     catch (restoreError) { console.error('[SANY QC] Local queue restore failed:', restoreError); }
+    await refreshQCTransactionList().catch(error => console.warn('[SANY QC] Dashboard transaction refresh deferred:', error));
 
   } catch (error) {
 
@@ -627,7 +628,6 @@ let qcSubmitting = false;
 let qcDBPromise = null;
 let qcProgressElement = null;
 let qcSubmitButton = null;
-let qcSubmitOriginalLabel = '';
 
 const qcForm = document.getElementById('qc-form');
 
@@ -755,15 +755,38 @@ function setQCProgress(message, state = 'info') {
 function setQCSubmitBusy(busy, label) {
   if (!qcSubmitButton && qcForm) qcSubmitButton = qcForm.querySelector('button[type="submit"]');
   if (!qcSubmitButton) return;
+  qcSubmitButton.disabled = Boolean(busy);
+  qcSubmitButton.classList.toggle('is-busy', Boolean(busy));
   if (busy) {
-    if (!qcSubmitButton.disabled) qcSubmitOriginalLabel = qcSubmitButton.textContent;
-    qcSubmitButton.disabled = true;
-    qcSubmitButton.textContent = label || 'MEMPROSES...';
+    qcSubmitButton.setAttribute('aria-busy', 'true');
+    qcSubmitButton.textContent = label || 'SEDANG MENYELESAIKAN...';
   } else {
-    qcSubmitButton.disabled = false;
-    if (qcSubmitOriginalLabel) qcSubmitButton.textContent = qcSubmitOriginalLabel;
-    qcSubmitOriginalLabel = '';
+    qcSubmitButton.removeAttribute('aria-busy');
+    qcSubmitButton.textContent = label || 'SIMPAN TRANSAKSI';
   }
+}
+
+function showQCFinalSuccess(qcTransactionId, photoCount) {
+  const panel = document.getElementById('qc-final-success');
+  const idNode = document.getElementById('qc-final-success-id');
+  const countNode = document.getElementById('qc-final-success-count');
+  if (idNode) idNode.textContent = String(qcTransactionId || '—');
+  if (countNode) countNode.textContent = `${Number(photoCount || 0)} foto`;
+  if (qcForm) qcForm.hidden = true;
+  if (panel) panel.hidden = false;
+  panel?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function startNewQCTransactionView() {
+  const panel = document.getElementById('qc-final-success');
+  if (panel) panel.hidden = true;
+  if (qcForm) qcForm.hidden = false;
+  setQCSubmitBusy(false, 'SIMPAN TRANSAKSI');
+  if (qcProgressElement) {
+    qcProgressElement.textContent = '';
+    qcProgressElement.style.display = 'none';
+  }
+  document.getElementById('do-number')?.focus();
 }
 
 function inferQCMimeType(file) {
@@ -1265,7 +1288,7 @@ async function submitQCForm(event) {
   }
   const values = getQCFormValues();
   if (!values.doNumber) {
-    setQCProgress('DO Number wajib diisi. Picking List Number boleh dikosongkan.', 'error');
+    setQCProgress('DO Number wajib diisi.', 'error');
     document.getElementById('do-number')?.focus();
     return;
   }
@@ -1279,35 +1302,55 @@ async function submitQCForm(event) {
   }
 
   qcSubmitting = true;
-  setQCSubmitBusy(true, 'MEMFINALISASI...');
+  let finalized = false;
+  setQCSubmitBusy(true, 'SEDANG MENYELESAIKAN...');
+  setQCProgress('Memeriksa foto dan menyimpan transaksi QC. Jangan tekan tombol lagi.', 'info');
   try {
     await updateLocalDraftFromForm();
     if (!currentLocalDraft) throw new Error('Draft transaksi tidak ditemukan. Pilih foto terlebih dahulu.');
+
+    // Ensure queued/failed photos are reconciled before the finalization call.
     await startQCUploadPipeline(true);
     const photos = await getPhotosForCurrentDraft();
     const notReady = photos.filter(p => p.status !== 'REGISTERED');
     if (notReady.length) {
-      throw new Error(`${notReady.length} foto belum siap. Periksa status foto; foto gagal dapat dicoba ulang dengan menekan SIMPAN TRANSAKSI lagi.`);
+      throw new Error(`${notReady.length} foto belum siap. Periksa status foto lalu tekan COBA LAGI. Foto yang sudah berhasil tidak perlu diunggah ulang.`);
     }
     const picking = photos.filter(p => p.photoType === 'PICKING_LIST').length;
     const part = photos.filter(p => p.photoType === 'PART').length;
     if (!picking || !part) throw new Error('Minimal satu foto Picking List dan satu foto Item / Part wajib tersedia.');
 
+    const completedId = currentLocalDraft.qcTransactionId;
     const response = await callInventoryApi('FINALIZE_QC_TRANSACTION', {
-      qcTransactionId: currentLocalDraft.qcTransactionId
+      qcTransactionId: completedId
     });
     const final = response.finalized || {};
-    const completedId = currentLocalDraft.qcTransactionId;
+    if (final.status !== 'FINALIZED') throw new Error('Server belum mengonfirmasi status FINALIZED. Silakan coba lagi.');
     const total = Number(final.photoCount || photos.length);
-    console.info('[SANY QC] Finalized', { qcTransactionId: completedId, photoCount: total, status: final.status });
-    await clearCompletedQCForm();
-    setQCProgress(`Dokumentasi QC berhasil disimpan.\nID Transaksi: ${completedId} · ${total} foto`, 'success');
+    console.info('[SANY QC] Finalized', { qcTransactionId: completedId, photoCount: total, status: final.status, duplicate: Boolean(final.duplicate) });
+
+    // Mark the local draft finalized before cleanup. If cleanup is interrupted,
+    // session recovery must not reopen a transaction already finalized on server.
+    if (currentLocalDraft) {
+      currentLocalDraft.status = 'FINALIZED';
+      currentLocalDraft.finalizedAt = new Date().toISOString();
+      await qcDBPut('transactions', currentLocalDraft);
+    }
+    finalized = true;
+    try {
+      await clearCompletedQCForm();
+    } catch (cleanupError) {
+      console.warn('[SANY QC] Local queue cleanup deferred after finalization:', cleanupError);
+      resetQCInMemoryState();
+    }
+    showQCFinalSuccess(completedId, total);
   } catch (error) {
     console.error('[SANY QC] Finalization failed:', error);
-    setQCProgress('Transaksi belum difinalisasi: ' + (error.message || error), 'error');
+    setQCProgress('Belum berhasil disimpan. ' + (error.message || error) + ' Foto yang sudah masuk Drive tetap tersimpan.', 'error');
+    setQCSubmitBusy(false, 'COBA LAGI');
   } finally {
     qcSubmitting = false;
-    setQCSubmitBusy(false);
+    if (!finalized) setQCSubmitBusy(false, 'COBA LAGI');
     await renderPhotos('picking');
     await renderPhotos('part');
   }
@@ -1327,39 +1370,83 @@ document.getElementById('remarks')?.addEventListener('change', () => updateLocal
 // Open transaction list: ADMIN sees all OPEN/STALE; PIC sees only owned records.
 async function refreshQCTransactionList() {
   const container = document.getElementById('qc-open-transactions-list');
-  if (!container || !inventoryUser) return;
-  container.textContent = 'Memuat transaksi...';
+  const panel = document.getElementById('dashboard-qc-open-panel');
+  const countNode = document.getElementById('qc-open-transactions-count');
+  if (!container || !panel) return;
+  if (!inventoryUser) {
+    panel.hidden = true;
+    container.replaceChildren();
+    if (countNode) countNode.textContent = '0';
+    return;
+  }
+
+  const refreshButton = document.getElementById('qc-refresh-transactions');
+  if (refreshButton) refreshButton.disabled = true;
+  if (!panel.hidden) container.textContent = 'Memuat transaksi...';
+
   try {
     const response = await callInventoryApi('LIST_OPEN_QC_TRANSACTIONS', {});
     const transactions = Array.isArray(response.transactions) ? response.transactions : [];
     container.replaceChildren();
+
+    // Keep the dashboard clean when there is nothing to resume.
     if (!transactions.length) {
-      const empty = document.createElement('p');
-      empty.className = 'field-help';
-      empty.textContent = 'Tidak ada transaksi OPEN / STALE.';
-      container.appendChild(empty);
+      panel.hidden = true;
+      if (countNode) countNode.textContent = '0';
       return;
     }
+
+    panel.hidden = false;
+    if (countNode) countNode.textContent = String(transactions.length);
+
     transactions.forEach(tx => {
       const card = document.createElement('div');
       card.className = 'qc-open-transaction-card';
-      card.style.cssText = 'border:1px solid #dfe3e8;border-radius:9px;padding:10px;margin:8px 0;background:#fff';
+
+      const top = document.createElement('div');
+      top.className = 'qc-open-transaction-top';
       const title = document.createElement('strong');
-      title.textContent = `${tx.qcTransactionId} · ${tx.status}`;
+      title.textContent = tx.qcTransactionId;
+      const status = document.createElement('span');
+      status.className = `qc-open-status ${String(tx.status || '').toLowerCase()}`;
+      status.textContent = tx.status || 'OPEN';
+      top.append(title, status);
+
       const details = document.createElement('p');
-      details.style.cssText = 'margin:5px 0;font-size:12px;color:#5f6368';
+      details.className = 'qc-open-transaction-meta';
       const counts = tx.photoCounts || {};
       details.textContent = `DO: ${tx.doNumber} · PL: ${tx.pickingList || '-'} · Foto PL: ${counts.pickingList || 0} · Part: ${counts.part || 0} · PIC: ${tx.ownerEmail || '-'}`;
+
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = 'button button-outline';
+      button.className = 'button button-outline qc-resume-button';
       button.textContent = 'LANJUTKAN TRANSAKSI';
-      button.addEventListener('click', () => loadQCTransaction(tx.qcTransactionId).catch(error => setQCProgress(error.message, 'error')));
-      card.append(title, details, button);
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        button.textContent = 'MEMBUKA...';
+        try {
+          await loadQCTransaction(tx.qcTransactionId);
+        } catch (error) {
+          button.disabled = false;
+          button.textContent = 'LANJUTKAN TRANSAKSI';
+          window.alert(error.message || 'Transaksi belum dapat dibuka.');
+        }
+      });
+
+      card.append(top, details, button);
       container.appendChild(card);
     });
   } catch (error) {
-    container.textContent = 'Daftar transaksi belum dapat dimuat: ' + (error.message || error);
+    container.replaceChildren();
+    const message = document.createElement('p');
+    message.className = 'qc-open-load-error';
+    message.textContent = 'Daftar transaksi belum dapat dimuat. Tekan REFRESH untuk mencoba lagi.';
+    container.appendChild(message);
+    panel.hidden = false;
+    if (countNode) countNode.textContent = '—';
+    console.error('[SANY QC] Unable to refresh open transactions:', error);
+  } finally {
+    if (refreshButton) refreshButton.disabled = false;
   }
 }
 
@@ -1485,10 +1572,7 @@ async function restoreQCSessionForCurrentUser() {
   const all = await qcDBGetAll('transactions');
   const drafts = all.filter(t => t.ownerUid === String(inventoryUser.uid) && t.status !== 'FINALIZED')
     .sort((a, b) => String(b.lastActivityAt || '').localeCompare(String(a.lastActivityAt || '')));
-  if (!drafts.length) {
-    refreshQCTransactionList();
-    return;
-  }
+  if (!drafts.length) return;
   const draft = drafts[0];
   currentLocalDraft = draft;
   document.getElementById('do-number').value = draft.doNumber || '';
@@ -1533,7 +1617,7 @@ async function restoreQCSessionForCurrentUser() {
         });
         await renderPhotos('picking');
         await renderPhotos('part');
-        setQCProgress(`Transaksi ${draft.qcTransactionId} ternyata sudah FINALIZED di server. Salinan antrean lokal dibersihkan.`, 'success');
+        showQCFinalSuccess(draft.qcTransactionId, (response.detail.photos || []).length || records.length);
         refreshQCTransactionList();
         return;
       }
@@ -1583,7 +1667,6 @@ async function restoreQCSessionForCurrentUser() {
     if (pending.length) startQCUploadPipeline(false).catch(() => {});
   }
   setQCProgress(`Draft QC dipulihkan dari perangkat. ${records.length} foto ditemukan.`, 'success');
-  refreshQCTransactionList();
 }
 
 if (qcForm) {
@@ -1591,6 +1674,7 @@ if (qcForm) {
   qcForm.addEventListener('submit', submitQCForm);
 }
 
+document.getElementById('qc-new-transaction-btn')?.addEventListener('click', startNewQCTransactionView);
 document.getElementById('qc-refresh-transactions')?.addEventListener('click', refreshQCTransactionList);
 
 // Keep queue in local storage if the page is refreshed or closed. No background
@@ -1621,5 +1705,5 @@ openQCQueueDB().then(() => requestQCPersistentStorage()).catch(error => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC AUTO RELAY 2.0.0'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC AUTO RELAY 2.0.2'
 );
