@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>SANY QC — Single Photo Relay Pilot</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, sans-serif; }
+    body { margin: 0; padding: 24px 16px; background: #f3f5f7; color: #18212b; }
+    main { max-width: 720px; margin: 0 auto; }
+    .card { background: #fff; border: 1px solid #dce2e8; border-radius: 14px; padding: 22px; box-shadow: 0 4px 18px rgba(0,0,0,.04); }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    p { line-height: 1.5; }
+    .muted { color: #5d6875; font-size: 13px; }
+    button { border: 0; border-radius: 9px; padding: 12px 16px; font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .primary { background: #1769aa; color: #fff; }
+    .secondary { background: #e9eef3; color: #1d2935; }
+    input[type=file] { display: block; width: 100%; margin: 14px 0; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+    #status { margin-top: 18px; padding: 14px; background: #f5f7f9; border: 1px solid #dce2e8; border-radius: 9px; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 48px; }
+    #status.ok { background: #edf8f0; border-color: #abd8b6; }
+    #status.warn { background: #fff8e8; border-color: #eed28b; }
+    #status.error { background: #fff0ef; border-color: #e8b1ad; }
+    .account { display:flex; justify-content:space-between; align-items:center; gap:12px; margin: 0 0 16px; }
+    .account span { overflow-wrap:anywhere; font-size: 13px; color:#56616d; }
+    .warning { border-left: 4px solid #d89b22; padding: 10px 12px; background:#fff8e8; font-size:13px; }
+    .steps { padding-left: 20px; color: #44515e; font-size: 13px; line-height: 1.6; }
+  </style>
+</head>
+<body>
+<main>
+  <div class="account">
+    <span id="account">Belum login</span>
+    <button id="logout" class="secondary" type="button" hidden>Logout</button>
+  </div>
+  <section class="card">
+    <h1>SANY QC — Single Photo Relay Pilot</h1>
+    <p class="muted">Pengujian satu foto per request: browser GitHub Pages → Apps Script → Google Drive. Tidak ada request PUT langsung dari browser ke Drive.</p>
+    <p class="warning"><strong>Catatan:</strong> Foto uji ditempatkan sementara di folder permanen PART, lalu dipindahkan ke Sampah setelah tes. Gunakan foto uji yang tidak sensitif dan bukan dokumentasi transaksi aktif. Batas uji awal 5 MB.</p>
+
+    <div id="loginPanel">
+      <p>Login menggunakan akun ADMIN SANY yang terdaftar dan berstatus ACTIVE di USER_ACCESS.</p>
+      <button id="login" class="primary" type="button">Login dengan Google</button>
+    </div>
+
+    <div id="testPanel" hidden>
+      <label for="testFile"><strong>Pilih satu foto uji</strong></label>
+      <input id="testFile" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif">
+      <p class="muted">Format: JPEG, PNG, WEBP, HEIC, HEIF. Maksimal 5 MB. File dikirim satu per request melalui Apps Script.</p>
+      <div class="actions">
+        <button id="runTest" class="primary" type="button">Mulai Tes Relay Upload</button>
+        <button id="cleanup" class="secondary" type="button">Bersihkan File Tes Terakhir</button>
+      </div>
+    </div>
+
+    <div id="status" role="status" aria-live="polite">Menunggu login ADMIN.</div>
+    <p class="muted">Tes ini tidak membuat folder QC baru, tidak mengubah QC_DOCUMENTATION, dan tidak menulis QC_UPLOAD_LOG. Tes hanya membuat satu file sementara di PART.</p>
+  </section>
+</main>
+
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+<script src="./firebase-config.js"></script>
+<script>
+'use strict';
+
+// Reuse the deployed Web App endpoint already configured in app.js v1.9.5.
+const API_URL = 'https://script.google.com/macros/s/AKfycbyp8c-1v-sJkJxwa02nR5BpQdipayr82sotT9fha_7IkXX4nFRCt-xHI-gCP-nM0q8dpg/exec';
+const MAX_BYTES = 5 * 1024 * 1024;
+const ACTIVE_TEST_KEY = 'sany_qc_relay_test_pending_v21';
+const $ = id => document.getElementById(id);
+let activeTest = readPendingTest();
+let busy = false;
+
+function readPendingTest() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ACTIVE_TEST_KEY) || 'null');
+    return parsed && parsed.nonce && parsed.fileName ? parsed : null;
+  } catch (_) { return null; }
+}
+
+function savePendingTest(value) {
+  activeTest = value;
+  if (value) localStorage.setItem(ACTIVE_TEST_KEY, JSON.stringify(value));
+  else localStorage.removeItem(ACTIVE_TEST_KEY);
+}
+
+function setStatus(message, state = '') {
+  $('status').textContent = message;
+  $('status').className = state;
+}
+
+function trustedOrigin(origin) {
+  try {
+    const url = new URL(origin);
+    return url.protocol === 'https:' && (
+      url.hostname === 'script.google.com' ||
+      url.hostname === 'googleusercontent.com' ||
+      url.hostname.endsWith('.googleusercontent.com')
+    );
+  } catch (_) { return false; }
+}
+
+// This is intentionally the same cross-origin transport pattern as app.js:
+// hidden iframe + HTML form POST + validated postMessage response.
+function api(action, data = {}) {
+  return new Promise(async (resolve, reject) => {
+    let iframe, form, timeout;
+    let finished = false;
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const requestId = 'relay-' + Array.from(bytes).map(x => x.toString(16).padStart(2, '0')).join('');
+
+    const cleanup = () => {
+      window.removeEventListener('message', onMessage);
+      clearTimeout(timeout);
+      if (form) form.remove();
+      if (iframe) iframe.remove();
+    };
+    const finish = (fn, value) => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      fn(value);
+    };
+    const onMessage = event => {
+      if (!trustedOrigin(event.origin)) return;
+      let result = event.data;
+      if (typeof result === 'string') {
+        try { result = JSON.parse(result); } catch (_) { return; }
+      }
+      if (!result || result.requestId !== requestId) return;
+      if (result.success === true) finish(resolve, result);
+      else finish(reject, new Error(result.message || 'Apps Script API gagal.'));
+    };
+
+    try {
+      const currentUser = firebase.auth().currentUser;
+      if (!currentUser) throw new Error('Silakan login kembali.');
+      const idToken = await currentUser.getIdToken();
+      const payload = JSON.stringify({ ...data, action, idToken, requestId });
+      const frameName = 'sany-relay-' + requestId;
+
+      iframe = document.createElement('iframe');
+      iframe.name = frameName;
+      iframe.title = 'SANY Apps Script API';
+      iframe.style.display = 'none';
+      form = document.createElement('form');
+      form.method = 'POST';
+      form.action = API_URL;
+      form.target = frameName;
+      form.enctype = 'application/x-www-form-urlencoded';
+      form.style.display = 'none';
+      const field = document.createElement('input');
+      field.type = 'hidden';
+      field.name = 'payload';
+      field.value = payload;
+      form.appendChild(field);
+
+      window.addEventListener('message', onMessage);
+      document.body.append(iframe, form);
+      timeout = setTimeout(() => finish(reject, new Error('Apps Script tidak merespons dalam 240 detik. Periksa Executions dan folder PART sebelum mengulang.')), 240000);
+      form.submit();
+    } catch (error) {
+      finish(reject, error);
+    }
+  });
+}
+
+function createNonce() {
+  const bytes = new Uint8Array(20);
+  crypto.getRandomValues(bytes);
+  return 'relay_test_' + Array.from(bytes).map(x => x.toString(16).padStart(2, '0')).join('');
+}
+
+function sanitizeDisplayName(value) {
+  return String(value || 'qc-upload-test.bin')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 120) || 'qc-upload-test.bin';
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const value = String(reader.result || '');
+      const comma = value.indexOf(',');
+      if (comma < 0) return reject(new Error('Foto tidak dapat dibaca sebagai Data URL.'));
+      resolve(value.slice(comma + 1));
+    };
+    reader.onerror = () => reject(new Error('Gagal membaca file foto dari perangkat.'));
+    reader.onabort = () => reject(new Error('Pembacaan foto dibatalkan.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function cleanupPendingTest(showResult = true) {
+  if (!activeTest) {
+    if (showResult) setStatus('Tidak ada file tes tertunda pada browser ini.', 'warn');
+    return { deleted: 0 };
+  }
+  const pending = { ...activeTest };
+  const response = await api('CLEANUP_QC_RELAY_TEST', pending);
+  const cleanup = response.cleanup || {};
+  if (Number(cleanup.deleted || 0) > 0) {
+    savePendingTest(null);
+    if (showResult) setStatus('PEMBERSIHAN BERHASIL\nFile uji sudah dipindahkan ke Sampah dari folder PART.', 'ok');
+  } else {
+    // Keep the nonce so the user can retry cleanup or inspect PART manually.
+    if (showResult) setStatus('Tidak ditemukan file dengan nonce ini. Penanda tes tetap disimpan sampai folder PART diverifikasi.', 'warn');
+  }
+  return cleanup;
+}
+
+async function runTest() {
+  if (busy) return;
+  const file = $('testFile').files && $('testFile').files[0];
+  if (!file) return setStatus('Pilih satu foto terlebih dahulu.', 'warn');
+  if (!/^image\/(jpeg|png|webp|heic|heif)$/i.test(file.type || '')) {
+    return setStatus('Format foto tidak didukung. Pilih JPEG, PNG, WEBP, HEIC, atau HEIF.', 'warn');
+  }
+  if (!file.size || file.size > MAX_BYTES) {
+    return setStatus('Ukuran foto harus lebih dari 0 dan maksimal 5 MB.', 'warn');
+  }
+  if (activeTest) {
+    return setStatus('Masih ada penanda tes sebelumnya. Klik Bersihkan File Tes Terakhir terlebih dahulu.', 'warn');
+  }
+
+  busy = true;
+  $('runTest').disabled = true;
+  $('cleanup').disabled = true;
+  let uploadResult = null;
+  let uploadError = null;
+  const pending = { nonce: createNonce(), fileName: sanitizeDisplayName(file.name) };
+  savePendingTest(pending);
+
+  try {
+    setStatus('Membaca satu foto uji dari perangkat...');
+    const base64 = await fileToBase64(file);
+    setStatus('Mengirim satu foto ke Apps Script. Setelah itu Apps Script menyimpan file ke folder PART...');
+    const response = await api('UPLOAD_QC_RELAY_TEST', {
+      ...pending,
+      mimeType: file.type.toLowerCase(),
+      fileSize: file.size,
+      base64: base64
+    });
+    uploadResult = response.testUpload;
+    if (!uploadResult || !uploadResult.fileId) {
+      throw new Error('Apps Script tidak mengembalikan File ID hasil upload.');
+    }
+  } catch (error) {
+    uploadError = error;
+  }
+
+  if (uploadResult && uploadResult.fileId) {
+    setStatus(
+      'UPLOAD RELAY: BERHASIL\n' +
+      'File ID: ' + uploadResult.fileId + '\n' +
+      'Ukuran tersimpan: ' + uploadResult.fileSize + ' byte\n' +
+      'Tujuan: folder PART\n' +
+      'Sekarang membersihkan file uji...'
+    );
+    try {
+      const cleanup = await cleanupPendingTest(false);
+      if (Number(cleanup.deleted || 0) > 0) {
+        setStatus(
+          'TES RELAY: LULUS\n' +
+          'Satu foto berhasil dikirim melalui Apps Script ke Google Drive.\n' +
+          'File ID terdeteksi: ' + uploadResult.fileId + '\n' +
+          'Ukuran: ' + uploadResult.fileSize + ' byte\n' +
+          'File uji dipindahkan ke Sampah: ' + cleanup.deleted,
+          'ok'
+        );
+      } else {
+        setStatus(
+          'UPLOAD RELAY: BERHASIL, PEMBERSIHAN PERLU DIPERIKSA\n' +
+          'File ID: ' + uploadResult.fileId + '\n' +
+          'Klik Bersihkan File Tes Terakhir, lalu periksa folder PART.',
+          'warn'
+        );
+      }
+    } catch (cleanupError) {
+      setStatus(
+        'UPLOAD RELAY: BERHASIL, PEMBERSIHAN GAGAL\n' +
+        'File ID: ' + uploadResult.fileId + '\n' +
+        cleanupError.message + '\n' +
+        'Gunakan tombol Bersihkan File Tes Terakhir.',
+        'warn'
+      );
+    }
+  } else {
+    let cleanupNote = '';
+    try {
+      const cleanup = await cleanupPendingTest(false);
+      cleanupNote = Number(cleanup.deleted || 0) > 0
+        ? '\nFile uji yang sempat terbentuk sudah dipindahkan ke Sampah.'
+        : '\nBelum ada file yang ditemukan untuk nonce ini. Penanda tetap disimpan; periksa folder PART sebelum mengulang.';
+    } catch (cleanupError) {
+      cleanupNote = '\nPembersihan belum berhasil: ' + cleanupError.message;
+    }
+    setStatus(
+      'TES RELAY: BELUM LULUS\n' +
+      (uploadError ? uploadError.message : 'Upload tidak berhasil.') + cleanupNote,
+      'error'
+    );
+  }
+
+  busy = false;
+  $('runTest').disabled = false;
+  $('cleanup').disabled = false;
+}
+
+$('login').addEventListener('click', async () => {
+  try {
+    const provider = new firebase.auth.GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    await firebase.auth().signInWithPopup(provider);
+  } catch (error) {
+    setStatus('Login gagal: ' + error.message, 'error');
+  }
+});
+$('logout').addEventListener('click', () => firebase.auth().signOut());
+$('runTest').addEventListener('click', runTest);
+$('cleanup').addEventListener('click', async () => {
+  if (busy) return;
+  busy = true;
+  $('cleanup').disabled = true;
+  try { await cleanupPendingTest(true); }
+  catch (error) { setStatus('Pembersihan gagal: ' + error.message, 'error'); }
+  finally { busy = false; $('cleanup').disabled = false; }
+});
+
+firebase.auth().setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(() => {});
+firebase.auth().onAuthStateChanged(user => {
+  $('account').textContent = user ? ('Login: ' + (user.email || user.uid)) : 'Belum login';
+  $('loginPanel').hidden = Boolean(user);
+  $('testPanel').hidden = !user;
+  $('logout').hidden = !user;
+  if (!user) setStatus('Silakan login menggunakan akun ADMIN SANY.');
+  else if (activeTest) setStatus('Login terdeteksi. Ada penanda file tes sebelumnya; periksa atau bersihkan sebelum memulai tes baru.', 'warn');
+  else setStatus('Login Firebase terdeteksi. Hak ADMIN akan diperiksa oleh Apps Script saat tes dimulai.');
+});
+</script>
+</body>
+</html>
