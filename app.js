@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 2.1.0 — One-click submit waits for in-flight uploads, then finalizes exactly once
+ * Version 2.1.1 — Required-photo notice removed; Save enabled only when required photo set exists
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -650,6 +650,7 @@ let qcDynamicQueueStats = null;
 const qcPendingPhotoAddTasks = new Set();
 const QC_QUEUE_IDLE_GRACE_MS = 500;
 let qcSubmitting = false;
+let qcSubmitPreflightRunning = false;
 let qcDBPromise = null;
 let qcProgressElement = null;
 let qcSubmitButton = null;
@@ -822,46 +823,68 @@ function setQCFormInteractionLocked_(locked) {
   });
 }
 
+function hideMissingQCPhotoNotice_() {
+  if (!qcProgressElement || !qcProgressElement.isConnected) {
+    qcProgressElement = document.getElementById('qc-upload-progress');
+  }
+  if (!qcProgressElement) return;
+  const message = String(qcProgressElement.textContent || '');
+  if (/Pilih foto Picking List dan Item\s*\/\s*Part terlebih dahulu|Foto Picking List dan Item\s*\/\s*Part wajib ditambahkan/i.test(message)) {
+    qcProgressElement.textContent = '';
+    qcProgressElement.style.display = 'none';
+  }
+}
+
 async function updateQCSubmitAvailability() {
-  if (!qcForm || qcSubmitting) return;
+  if (!qcForm || qcSubmitting || qcSubmitPreflightRunning) return;
   if (!qcSubmitButton && qcForm) qcSubmitButton = qcForm.querySelector('button[type="submit"], input[type="submit"]');
   if (!qcSubmitButton) return;
 
-  if (!currentLocalDraft) {
-    qcSubmitButton.disabled = false;
-    qcSubmitButton.classList.remove('is-busy');
-    qcSubmitButton.removeAttribute('aria-busy');
-    qcSubmitButton.textContent = 'SIMPAN TRANSAKSI';
-    return;
-  }
-
-  const records = await getPhotosForCurrentDraft().catch(() => []);
+  const records = currentLocalDraft
+    ? await getPhotosForCurrentDraft().catch(() => [])
+    : [];
+  const pickingCount = records.filter(record =>
+    record.kind === 'picking' || record.photoType === 'PICKING_LIST'
+  ).length;
+  const partCount = records.filter(record =>
+    record.kind === 'part' || record.photoType === 'PART'
+  ).length;
   const failed = records.filter(record => record.status === 'FAILED' && record.blob && record.blob.size);
   const needsReselect = records.filter(record => record.status === 'NEEDS_RESELECT' ||
     (record.status === 'FAILED' && (!record.blob || !record.blob.size)));
-  const pending = records.filter(record => ['WAITING_FOR_DO', 'QUEUED', 'UPLOADING'].includes(record.status));
   const doNumber = getQCFormValues().doNumber;
 
   qcSubmitButton.classList.remove('is-busy');
   qcSubmitButton.removeAttribute('aria-busy');
 
+  // Required photo categories remain mandatory. Instead of displaying a
+  // warning banner, keep Save disabled until both categories have a record.
+  if (!pickingCount || !partCount) {
+    qcSubmitButton.disabled = true;
+    qcSubmitButton.textContent = 'SIMPAN TRANSAKSI';
+    hideMissingQCPhotoNotice_();
+    return;
+  }
+
   if (needsReselect.length) {
     qcSubmitButton.disabled = true;
     qcSubmitButton.textContent = `PILIH ULANG ${needsReselect.length} FOTO`;
-  } else if (pending.length && !doNumber) {
+  } else if (!doNumber) {
     qcSubmitButton.disabled = true;
     qcSubmitButton.textContent = 'ISI DO NUMBER';
   } else {
-    // Save is intentionally enabled while uploads are pending. One click locks
-    // the form, drains the live upload queue, retries available failed files
-    // once, and then finalizes the same QC Transaction ID.
+    // Save stays enabled while uploads are pending: one click waits for the
+    // live worker pool, retries available failures once, then finalizes.
     qcSubmitButton.disabled = false;
     qcSubmitButton.textContent = 'SIMPAN TRANSAKSI';
   }
 
-  if (pending.length && doNumber) {
+  const pendingCount = records.filter(record =>
+    ['WAITING_FOR_DO', 'QUEUED', 'UPLOADING'].includes(record.status)
+  ).length;
+  if (pendingCount && doNumber) {
     setQCProgress(
-      `${records.length} foto · ${records.filter(r => r.status === 'REGISTERED').length} tersimpan · ${pending.length} sedang diproses.`,
+      `${records.length} foto · ${records.filter(record => record.status === 'REGISTERED').length} tersimpan · ${pendingCount} sedang diproses.`,
       'info'
     );
   } else if (failed.length && doNumber) {
@@ -1897,7 +1920,7 @@ async function waitForQCPhotoUploadsBeforeFinalize_() {
 
 async function submitQCForm(event) {
   event.preventDefault();
-  if (qcSubmitting) return;
+  if (qcSubmitting || qcSubmitPreflightRunning) return;
   if (!inventoryUser) {
     setQCProgress('Silakan login kembali.', 'error');
     showView('login-view');
@@ -1911,9 +1934,30 @@ async function submitQCForm(event) {
     return;
   }
 
-  // Lock immediately on the first Save tap. A file-selection handler may
-  // still be persisting its Blob into IndexedDB; it is awaited below before
-  // we validate the final photo set.
+  // Quiet preflight: wait for any active camera/file selection to persist its
+  // Blob. If a required photo category is missing, leave Save disabled without
+  // displaying the long validation notice inside the form.
+  let requiredPhotoSetReady = false;
+  qcSubmitPreflightRunning = true;
+  try {
+    await waitForPendingQCPhotoAdds_();
+    const preflightRecords = currentLocalDraft
+      ? await getPhotosForCurrentDraft()
+      : [];
+    const hasPicking = preflightRecords.some(photo => photo.kind === 'picking' || photo.photoType === 'PICKING_LIST');
+    const hasPart = preflightRecords.some(photo => photo.kind === 'part' || photo.photoType === 'PART');
+    requiredPhotoSetReady = Boolean(hasPicking && hasPart);
+  } finally {
+    qcSubmitPreflightRunning = false;
+  }
+  if (!requiredPhotoSetReady) {
+    hideMissingQCPhotoNotice_();
+    await updateQCSubmitAvailability();
+    return;
+  }
+
+  // Lock immediately on the first Save tap after both required photo categories
+  // exist. Uploads may still be in progress; this submit waits for them automatically.
   qcSubmitting = true;
   let finalized = false;
   let retryLabel = 'COBA FINALISASI LAGI';
@@ -1966,7 +2010,10 @@ async function submitQCForm(event) {
     progressTimer = window.setInterval(updateSubmitProgress, 1500);
 
     await waitForPendingQCPhotoAdds_();
-    if (!currentLocalDraft) throw new Error('Pilih foto Picking List dan Item / Part terlebih dahulu.');
+    if (!currentLocalDraft) {
+      hideMissingQCPhotoNotice_();
+      return;
+    }
 
     // Validate photo categories from the durable local queue after any active
     // file-selection handlers have finished persisting their records.
@@ -1978,7 +2025,8 @@ async function submitQCForm(event) {
       photo.kind === 'part' || photo.photoType === 'PART'
     ).length;
     if (!initialPickingCount || !initialPartCount) {
-      throw new Error('Foto Picking List dan Item / Part wajib ditambahkan.');
+      hideMissingQCPhotoNotice_();
+      return;
     }
     if (initialPickingCount > MAX_PICKING_PHOTOS) {
       throw new Error('Maksimal 10 foto Picking List per transaksi.');
@@ -2075,19 +2123,24 @@ async function submitQCForm(event) {
 
       const detail = remoteStatus ? `Status server: ${remoteStatus}. ` : '';
       const safeMessage = error && error.message ? error.message : 'Terjadi gangguan komunikasi.';
-      const nextAction = missingPhotos.length
-        ? 'Pilih ulang foto yang tidak tersedia.'
-        : failedPhotos.length
-          ? 'Foto yang berhasil tetap aman. Tekan kembali tombol untuk mencoba ulang foto yang gagal dan menyelesaikan transaksi.'
-          : hasPendingUploads
-            ? 'Upload yang sedang berjalan akan dilanjutkan saat sistem aktif kembali.'
-            : 'Coba finalisasi kembali. Foto yang sudah tersimpan tidak akan diunggah ulang.';
+      const missingRequiredPhotoSelection = /Pilih foto Picking List dan Item\s*\/\s*Part terlebih dahulu|Foto Picking List dan Item\s*\/\s*Part wajib ditambahkan/i.test(safeMessage);
+      if (missingRequiredPhotoSelection) {
+        hideMissingQCPhotoNotice_();
+      } else {
+        const nextAction = missingPhotos.length
+          ? 'Pilih ulang foto yang tidak tersedia.'
+          : failedPhotos.length
+            ? 'Foto yang berhasil tetap aman. Tekan kembali tombol untuk mencoba ulang foto yang gagal dan menyelesaikan transaksi.'
+            : hasPendingUploads
+              ? 'Upload yang sedang berjalan akan dilanjutkan saat sistem aktif kembali.'
+              : 'Coba finalisasi kembali. Foto yang sudah tersimpan tidak akan diunggah ulang.';
 
-      setQCProgress(
-        `${detail}${safeMessage} ${nextAction}`,
-        hasPendingUploads ? 'info' : 'error',
-        true
-      );
+        setQCProgress(
+          `${detail}${safeMessage} ${nextAction}`,
+          hasPendingUploads ? 'info' : 'error',
+          true
+        );
+      }
     }
   } finally {
     if (progressTimer) {
@@ -2129,9 +2182,13 @@ async function markLocalQCFinalizedAndShowSuccess(qcTransactionId, photoCount) {
 // If the user selects photos before entering a DO Number, the Blob stays in
 // IndexedDB. Once DO Number is completed, auto-upload begins without waiting
 // for the final Save button.
+document.getElementById('do-number')?.addEventListener('input', () => {
+  updateQCSubmitAvailability().catch(error => console.warn('[SANY QC] Submit availability refresh deferred:', error));
+});
 document.getElementById('do-number')?.addEventListener('blur', async () => {
   if (!currentLocalDraft) return;
   await updateLocalDraftFromForm();
+  await updateQCSubmitAvailability();
   if (getQCFormValues().doNumber) startQCUploadPipeline(false).catch(() => {});
 });
 document.getElementById('picking-list')?.addEventListener('change', () => updateLocalDraftFromForm().catch(() => {}));
@@ -2330,6 +2387,7 @@ async function loadQCTransaction(qcId) {
   await renderPhotos('picking');
   await renderPhotos('part');
   showView('qc-view');
+  await updateQCSubmitAvailability();
   setQCProgress(`Melanjutkan ${qcId}. Foto yang belum selesai akan diperiksa dan dilanjutkan dari IndexedDB.`, 'info');
   const remaining = (await getPhotosForCurrentDraft()).filter(p => ['QUEUED', 'FAILED', 'UPLOADING'].includes(p.status) && p.blob && p.blob.size);
   if (remaining.length) startQCUploadPipeline(true).catch(() => {});
@@ -2437,11 +2495,13 @@ async function restoreQCSessionForCurrentUser() {
     if (pending.length) startQCUploadPipeline(false).catch(() => {});
   }
   setQCProgress(`Draft QC dipulihkan dari perangkat. ${records.length} foto ditemukan.`, 'success');
+  await updateQCSubmitAvailability();
 }
 
 if (qcForm) {
   qcSubmitButton = qcForm.querySelector('button[type="submit"], input[type="submit"]');
   qcForm.addEventListener('submit', submitQCForm);
+  updateQCSubmitAvailability().catch(error => console.warn('[SANY QC] Initial submit availability refresh deferred:', error));
 }
 
 document.getElementById('qc-new-transaction-btn')?.addEventListener('click', startNewQCTransactionView);
@@ -2475,5 +2535,5 @@ openQCQueueDB().then(() => requestQCPersistentStorage()).catch(error => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC ONE-CLICK FINALIZE 2.1.0'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC ONE-CLICK FINALIZE 2.1.1'
 );
