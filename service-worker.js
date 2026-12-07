@@ -1,8 +1,8 @@
-/* SANY Inventory PWA service worker v2.0.7 — QC form reset and timezone diagnostics */
+/* SANY Inventory PWA service worker v2.0.9 — Self Pickup-style photo compression */
 'use strict';
 
 const CACHE_PREFIX = 'sany-inventory-shell-';
-const CACHE_NAME = CACHE_PREFIX + '2.0.7';
+const CACHE_NAME = CACHE_PREFIX + '2.0.9';
 
 function appUrl(path) {
   return new URL(path, self.registration.scope).toString();
