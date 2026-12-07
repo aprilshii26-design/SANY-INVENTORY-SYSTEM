@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 2.0.7 — completed form reset + timezone diagnostics; original photo bytes preserved
+ * Version 2.0.9 — Self Pickup-style adaptive JPEG compression; original retained locally until finalization
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -615,6 +615,20 @@ const PHOTO_UPLOAD_TYPE = { picking: 'PICKING_LIST', part: 'PART' };
 const QC_IDB_NAME = 'SANY_QC_QUEUE';
 const QC_IDB_VERSION = 1;
 
+// Self Pickup-inspired image preparation profile.
+// The original photo remains in IndexedDB; only the upload copy is compressed.
+const QC_IMAGE_COMPRESSION = Object.freeze({
+  enabled: true,
+  maxDimension: 1600,
+  jpegQuality: 0.72,
+  maxParallelPreparations: 2,
+  minimumSavingBytes: 32 * 1024,
+  minimumSavingRatio: 0.05
+});
+let qcCompressionActive = 0;
+const qcCompressionWaiters = [];
+
+
 const qcFileIds = new WeakMap();
 const qcFileMeta = new WeakMap();
 const qcPreviewUrls = new WeakMap();
@@ -1120,8 +1134,21 @@ function buildQCPhotoFileRecord(file, kind, draft) {
     fileName: file.name || `${photoId}.jpg`,
     mimeType,
     fileSize: Number(file.size || 0),
+    originalFileName: file.name || `${photoId}.jpg`,
+    originalMimeType: mimeType,
+    originalFileSize: Number(file.size || 0),
     lastModified: Number(file.lastModified || Date.now()),
+    // Keep the original file in IndexedDB for recovery and preview.
     blob: file,
+    // The compressed upload copy is prepared once and reused for retries.
+    uploadPrepared: false,
+    uploadBlob: null,
+    uploadFileName: '',
+    uploadMimeType: '',
+    uploadFileSize: 0,
+    compressionApplied: false,
+    compressionStatus: 'PENDING',
+    compressionMs: 0,
     status: getQCFormValues().doNumber ? 'QUEUED' : 'WAITING_FOR_DO',
     fileId: '',
     fileUrl: '',
@@ -1245,6 +1272,153 @@ function fileToDataUrl(fileOrBlob) {
   });
 }
 
+/** Limit simultaneous Canvas decodes so PDA memory/CPU is not overwhelmed. */
+async function withQCCompressionSlot(task) {
+  if (qcCompressionActive < QC_IMAGE_COMPRESSION.maxParallelPreparations) {
+    qcCompressionActive++;
+  } else {
+    await new Promise(resolve => qcCompressionWaiters.push(resolve));
+    // The released slot is handed directly to this waiter; active count stays unchanged.
+  }
+  try {
+    return await task();
+  } finally {
+    const next = qcCompressionWaiters.shift();
+    if (next) next();
+    else qcCompressionActive = Math.max(0, qcCompressionActive - 1);
+  }
+}
+
+function qcCompressedJpegName(originalName) {
+  const name = String(originalName || 'qc-photo').trim() || 'qc-photo';
+  const base = name.replace(/\.[^./\\]+$/, '') || 'qc-photo';
+  return base + '.jpg';
+}
+
+/**
+ * Prepare a Self Pickup-style JPEG upload artifact.
+ * Profile: longest side <= 1600px, JPEG quality 0.72.
+ * The source Blob is never modified and remains in IndexedDB.
+ * If decoding/Canvas is unsupported (e.g. some HEIC browsers), or the result
+ * does not save meaningful bytes, the original file is uploaded unchanged.
+ */
+async function createQCUploadArtifact(record) {
+  const original = record.blob;
+  const originalName = record.originalFileName || record.fileName || 'qc-photo';
+  const originalMime = record.originalMimeType || record.mimeType || original.type || 'image/jpeg';
+  const originalSize = Number(record.originalFileSize || record.fileSize || original.size || 0);
+  const startedAt = performance.now();
+  let bitmap = null;
+  let canvas = null;
+
+  const useOriginal = (reason, errorMessage = '') => ({
+    blob: original,
+    fileName: originalName,
+    mimeType: originalMime,
+    originalSize,
+    uploadSize: originalSize,
+    compressionApplied: false,
+    compressionStatus: reason,
+    compressionMs: Math.round(performance.now() - startedAt),
+    compressionError: errorMessage
+  });
+
+  if (!QC_IMAGE_COMPRESSION.enabled || !/^image\//i.test(originalMime)) {
+    return useOriginal('SKIPPED_UNSUPPORTED_TYPE');
+  }
+
+  try {
+    if (typeof createImageBitmap !== 'function') {
+      return useOriginal('FALLBACK_ORIGINAL', 'createImageBitmap tidak didukung browser.');
+    }
+
+    bitmap = await createImageBitmap(original);
+    const maxSide = Math.max(bitmap.width, bitmap.height);
+    if (!maxSide || !bitmap.width || !bitmap.height) {
+      return useOriginal('FALLBACK_ORIGINAL', 'Dimensi foto tidak valid.');
+    }
+
+    const scale = Math.min(1, QC_IMAGE_COMPRESSION.maxDimension / maxSide);
+    canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+
+    const context = canvas.getContext('2d', { alpha: false });
+    if (!context) return useOriginal('FALLBACK_ORIGINAL', 'Canvas 2D tidak tersedia.');
+
+    // JPEG has no alpha channel; use white as a predictable background.
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+
+    const compressed = await new Promise((resolve, reject) => {
+      canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Canvas gagal menghasilkan JPEG.')),
+        'image/jpeg', QC_IMAGE_COMPRESSION.jpegQuality);
+    });
+
+    const savingBytes = originalSize - compressed.size;
+    const requiredSaving = Math.max(
+      QC_IMAGE_COMPRESSION.minimumSavingBytes,
+      Math.round(originalSize * QC_IMAGE_COMPRESSION.minimumSavingRatio)
+    );
+
+    if (savingBytes < requiredSaving) {
+      return useOriginal('SKIPPED_NOT_SMALLER_ENOUGH');
+    }
+
+    return {
+      blob: compressed,
+      fileName: qcCompressedJpegName(originalName),
+      mimeType: 'image/jpeg',
+      originalSize,
+      uploadSize: compressed.size,
+      compressionApplied: true,
+      compressionStatus: 'COMPRESSED_JPEG_1600_Q72',
+      compressionMs: Math.round(performance.now() - startedAt),
+      compressionError: ''
+    };
+  } catch (error) {
+    return useOriginal('FALLBACK_ORIGINAL', String(error.message || error));
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+}
+
+async function prepareQCPhotoForUpload(record) {
+  // Reuse the same prepared bytes after refresh/retry; do not recompress.
+  if (record.uploadPrepared) {
+    const cachedBlob = record.uploadBlob && record.uploadBlob.size ? record.uploadBlob : record.blob;
+    return {
+      blob: cachedBlob,
+      fileName: record.uploadFileName || record.fileName,
+      mimeType: record.uploadMimeType || record.mimeType,
+      originalSize: Number(record.originalFileSize || record.fileSize || record.blob.size || 0),
+      uploadSize: Number(record.uploadFileSize || cachedBlob.size || 0),
+      compressionApplied: Boolean(record.compressionApplied),
+      compressionStatus: record.compressionStatus || 'REUSED_PREPARED_FILE',
+      compressionMs: 0,
+      compressionError: ''
+    };
+  }
+
+  const artifact = await withQCCompressionSlot(() => createQCUploadArtifact(record));
+  record.uploadPrepared = true;
+  record.uploadBlob = artifact.compressionApplied ? artifact.blob : null;
+  record.uploadFileName = artifact.fileName;
+  record.uploadMimeType = artifact.mimeType;
+  record.uploadFileSize = artifact.uploadSize;
+  record.compressionApplied = artifact.compressionApplied;
+  record.compressionStatus = artifact.compressionStatus;
+  record.compressionMs = artifact.compressionMs;
+  record.compressionError = artifact.compressionError || '';
+  await qcDBPut('photos', record);
+  return artifact;
+}
+
 async function uploadOneQCPhoto(record) {
   const photoStartedAt = performance.now();
   if (!record.blob || !record.blob.size) {
@@ -1254,48 +1428,84 @@ async function uploadOneQCPhoto(record) {
     await qcDBPut('photos', record);
     return { ok: false, message: record.error, durationMs: Math.round(performance.now() - photoStartedAt) };
   }
+
   record.status = 'UPLOADING';
   record.updatedAt = new Date().toISOString();
   record.error = '';
   await qcDBPut('photos', record);
   scheduleQCPhotoRender(record.kind);
 
+  let artifact = null;
   try {
-    const dataUrl = await fileToDataUrl(record.blob);
+    artifact = await prepareQCPhotoForUpload(record);
+    if (!artifact.blob || !artifact.blob.size) throw new Error('File hasil persiapan upload kosong.');
+    if (artifact.uploadSize > MAX_QC_PHOTO_BYTES) throw new Error('Ukuran foto setelah persiapan masih melebihi 5 MB.');
+
+    const dataUrl = await fileToDataUrl(artifact.blob);
     const base64 = dataUrl.substring(dataUrl.indexOf(',') + 1);
     const uploadPayload = {
       photoId: record.photoId,
       qcTransactionId: currentLocalDraft.qcTransactionId,
       photoType: record.photoType,
-      fileName: record.fileName,
-      mimeType: record.mimeType,
-      fileSize: record.fileSize,
+      fileName: artifact.fileName,
+      mimeType: artifact.mimeType,
+      fileSize: artifact.uploadSize,
       base64: base64
     };
+
     let response = await callInventoryApi('UPLOAD_QC_PHOTO', uploadPayload);
     let upload = response.upload || {};
     // A retry that races an earlier in-flight request waits for the deterministic
-    // Photo ID rather than creating a duplicate Drive file. Re-send same ID only.
+    // Photo ID rather than creating a duplicate Drive file. Re-send identical bytes only.
     for (let attempt = 0; upload.inProgress && attempt < 4; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 1500));
       response = await callInventoryApi('UPLOAD_QC_PHOTO', uploadPayload);
       upload = response.upload || {};
     }
     if (!upload.fileId || upload.status !== 'UPLOADED') throw new Error(upload.message || 'Backend belum mengonfirmasi File ID.');
+
     record.qcTransactionId = currentLocalDraft.qcTransactionId;
     record.status = 'REGISTERED';
     record.fileId = upload.fileId;
     record.fileUrl = upload.fileUrl || '';
     record.uploadedAt = new Date().toISOString();
+    record.uploadedFileSize = Number(upload.fileSize || artifact.uploadSize);
     record.updatedAt = new Date().toISOString();
     record.error = '';
     await qcDBPut('photos', record);
     uploadedPhotoIds.add(record.photoId);
-    console.info('[SANY QC] Photo upload completed', { photoId: record.photoId, fileSize: record.fileSize, clientTransport: response.__clientTransport || null });
+
+    const reductionPercent = artifact.originalSize > 0
+      ? Math.max(0, Number(((artifact.originalSize - artifact.uploadSize) / artifact.originalSize * 100).toFixed(1)))
+      : 0;
+    console.info('[SANY QC] Photo upload completed', {
+      photoId: record.photoId,
+      originalFileName: record.originalFileName || record.fileName,
+      uploadFileName: artifact.fileName,
+      originalFileSize: artifact.originalSize,
+      uploadFileSize: artifact.uploadSize,
+      compressionApplied: artifact.compressionApplied,
+      compressionStatus: artifact.compressionStatus,
+      compressionMs: artifact.compressionMs,
+      reductionPercent,
+      clientTransport: response.__clientTransport || null
+    });
+
     currentLocalDraft.lastActivityAt = new Date().toISOString();
     await qcDBPut('transactions', currentLocalDraft);
     scheduleQCPhotoRender(record.kind);
-    return { ok: true, photoId: record.photoId, fileId: record.fileId, durationMs: Math.round(performance.now() - photoStartedAt), clientTransport: response.__clientTransport || null };
+    return {
+      ok: true,
+      photoId: record.photoId,
+      fileId: record.fileId,
+      durationMs: Math.round(performance.now() - photoStartedAt),
+      originalFileSize: artifact.originalSize,
+      uploadFileSize: artifact.uploadSize,
+      compressionApplied: artifact.compressionApplied,
+      compressionMs: artifact.compressionMs,
+      reductionPercent,
+      clientTransport: response.__clientTransport || null
+    };
   } catch (error) {
     record.status = 'FAILED';
     record.error = String(error.message || error).slice(0, 400);
@@ -1303,7 +1513,16 @@ async function uploadOneQCPhoto(record) {
     await qcDBPut('photos', record);
     scheduleQCPhotoRender(record.kind);
     console.error('[SANY QC] Photo upload failed:', record.photoId, error);
-    return { ok: false, photoId: record.photoId, message: record.error, durationMs: Math.round(performance.now() - photoStartedAt) };
+    return {
+      ok: false,
+      photoId: record.photoId,
+      message: record.error,
+      durationMs: Math.round(performance.now() - photoStartedAt),
+      originalFileSize: Number(record.originalFileSize || record.fileSize || 0),
+      uploadFileSize: Number(record.uploadFileSize || record.fileSize || 0),
+      compressionApplied: Boolean(record.compressionApplied),
+      compressionMs: Number(record.compressionMs || 0)
+    };
   }
 }
 
@@ -1347,6 +1566,9 @@ async function runQCUploadWorkers() {
     succeeded: 0,
     failed: 0,
     totalBytes: 0,
+    totalUploadedBytes: 0,
+    compressionAppliedCount: 0,
+    totalCompressionMs: 0,
     maxConcurrent: 0,
     totalPhotoDurationMs: 0,
     totalClientApiMs: 0,
@@ -1386,8 +1608,11 @@ async function runQCUploadWorkers() {
         }
 
         stats.totalPhotoDurationMs += Number(result.durationMs || 0);
+        stats.totalCompressionMs += Number(result.compressionMs || 0);
         if (result.ok) {
           stats.succeeded++;
+          stats.totalUploadedBytes += Number(result.uploadFileSize || record.fileSize || 0);
+          if (result.compressionApplied) stats.compressionAppliedCount++;
           const transport = result.clientTransport || {};
           stats.totalClientApiMs += Number(transport.totalMs || 0);
           stats.totalSubmitToMessageMs += Number(transport.submitToMessageMs || 0);
@@ -1430,7 +1655,14 @@ async function runQCUploadWorkers() {
     concurrencyLimit: QC_DRIVE_CONCURRENCY_DEFAULT,
     maxConcurrentObserved: stats.maxConcurrent,
     durationMs,
-    totalBytes: stats.totalBytes,
+    totalOriginalBytes: stats.totalBytes,
+    totalUploadedBytes: stats.totalUploadedBytes,
+    bytesSaved: Math.max(0, stats.totalBytes - stats.totalUploadedBytes),
+    reductionPercent: stats.totalBytes > 0
+      ? Number((Math.max(0, stats.totalBytes - stats.totalUploadedBytes) / stats.totalBytes * 100).toFixed(1))
+      : 0,
+    compressionAppliedCount: stats.compressionAppliedCount,
+    averageCompressionMs: stats.photoCount ? Math.round(stats.totalCompressionMs / stats.photoCount) : 0,
     averageQueueMsPerPhoto: stats.photoCount ? Math.round(durationMs / stats.photoCount) : 0,
     averagePhotoDurationMs: stats.photoCount ? Math.round(stats.totalPhotoDurationMs / stats.photoCount) : 0,
     averageClientApiMs: stats.succeeded ? Math.round(stats.totalClientApiMs / stats.succeeded) : 0,
