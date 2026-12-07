@@ -4,7 +4,7 @@
 /**
  * SANY INVENTORY SYSTEM
  * FRONTEND APPLICATION
- * Version 2.1.1 — Required-photo notice removed; Save enabled only when required photo set exists
+ * Version 2.1.2 — Immediate save feedback; restore camera controls for new transactions
  *
  * Firebase Authentication
  * Google Apps Script API
@@ -650,7 +650,6 @@ let qcDynamicQueueStats = null;
 const qcPendingPhotoAddTasks = new Set();
 const QC_QUEUE_IDLE_GRACE_MS = 500;
 let qcSubmitting = false;
-let qcSubmitPreflightRunning = false;
 let qcDBPromise = null;
 let qcProgressElement = null;
 let qcSubmitButton = null;
@@ -836,7 +835,7 @@ function hideMissingQCPhotoNotice_() {
 }
 
 async function updateQCSubmitAvailability() {
-  if (!qcForm || qcSubmitting || qcSubmitPreflightRunning) return;
+  if (!qcForm || qcSubmitting) return;
   if (!qcSubmitButton && qcForm) qcSubmitButton = qcForm.querySelector('button[type="submit"], input[type="submit"]');
   if (!qcSubmitButton) return;
 
@@ -977,6 +976,9 @@ function startNewQCTransactionView() {
   if (qcForm) qcForm.hidden = false;
   // Defensive reset: a new transaction must never inherit the previous DO/PL/remarks.
   resetQCFormInputsAndGallery_();
+  // A successful submission intentionally leaves the old form locked. Restore
+  // camera/file buttons and hidden inputs before accepting a new transaction.
+  setQCFormInteractionLocked_(false);
   setQCSubmitBusy(false, 'SIMPAN TRANSAKSI');
   updateQCSubmitAvailability().catch(error => console.warn('[SANY QC] New form state refresh deferred:', error));
   document.getElementById('do-number')?.focus();
@@ -1279,9 +1281,14 @@ async function addPhotos(kind, fileList) {
       return;
     }
     setQCProgress(`${valid.length} foto ditambahkan. Upload otomatis sedang dimulai...`, 'info');
-    await startQCUploadPipeline(false);
-    const remaining = (await getPhotosForCurrentDraft()).some(r => r.status === 'QUEUED' && r.blob && r.blob.size);
-    if (remaining && !qcUploadRunnerPromise) await startQCUploadPipeline(false);
+
+    // Keep the photo-selection task limited to validation + durable IndexedDB
+    // registration. Do not make Save wait for the entire network upload here.
+    // The submit flow will immediately show its busy state, then await the
+    // same shared upload runner before server finalization.
+    startQCUploadPipeline(false).catch(error => {
+      console.warn('[SANY QC] Background photo upload start deferred:', error);
+    });
   } catch (error) {
     console.error('[SANY QC] Add photo failed:', error);
     setQCProgress('Foto belum dapat diproses: ' + (error.message || error), 'error');
@@ -1920,7 +1927,7 @@ async function waitForQCPhotoUploadsBeforeFinalize_() {
 
 async function submitQCForm(event) {
   event.preventDefault();
-  if (qcSubmitting || qcSubmitPreflightRunning) return;
+  if (qcSubmitting) return;
   if (!inventoryUser) {
     setQCProgress('Silakan login kembali.', 'error');
     showView('login-view');
@@ -1934,30 +1941,9 @@ async function submitQCForm(event) {
     return;
   }
 
-  // Quiet preflight: wait for any active camera/file selection to persist its
-  // Blob. If a required photo category is missing, leave Save disabled without
-  // displaying the long validation notice inside the form.
-  let requiredPhotoSetReady = false;
-  qcSubmitPreflightRunning = true;
-  try {
-    await waitForPendingQCPhotoAdds_();
-    const preflightRecords = currentLocalDraft
-      ? await getPhotosForCurrentDraft()
-      : [];
-    const hasPicking = preflightRecords.some(photo => photo.kind === 'picking' || photo.photoType === 'PICKING_LIST');
-    const hasPart = preflightRecords.some(photo => photo.kind === 'part' || photo.photoType === 'PART');
-    requiredPhotoSetReady = Boolean(hasPicking && hasPart);
-  } finally {
-    qcSubmitPreflightRunning = false;
-  }
-  if (!requiredPhotoSetReady) {
-    hideMissingQCPhotoNotice_();
-    await updateQCSubmitAvailability();
-    return;
-  }
-
-  // Lock immediately on the first Save tap after both required photo categories
-  // exist. Uploads may still be in progress; this submit waits for them automatically.
+  // Claim the submit synchronously on the first tap. The busy label, disabled
+  // state, and progress message must appear before waiting for IndexedDB or
+  // photo uploads; otherwise PDA operators see no response while the queue runs.
   qcSubmitting = true;
   let finalized = false;
   let retryLabel = 'COBA FINALISASI LAGI';
@@ -2535,5 +2521,5 @@ openQCQueueDB().then(() => requestQCPersistentStorage()).catch(error => {
 // Kamera hanya untuk dokumentasi QC.
 
 console.log(
-  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC ONE-CLICK FINALIZE 2.1.1'
+  'SANY INVENTORY SYSTEM FRONTEND INITIALIZED - QC ONE-CLICK FINALIZE 2.1.2'
 );
