@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#D71920">
+  <title>SANY QC — Native Blob Bridge Pilot v2.3</title>
+  <style>
+    :root { color-scheme: light; --red:#c8102e; --green:#167c3a; --border:#d8dce2; --muted:#667085; }
+    * { box-sizing: border-box; }
+    body { margin:0; padding:24px 14px 48px; background:#f3f4f6; color:#20232a; font:15px/1.45 Arial,sans-serif; }
+    .wrap { max-width:760px; margin:0 auto; }
+    .card { background:#fff; border:1px solid #e3e5e8; border-radius:16px; padding:22px; box-shadow:0 6px 24px rgba(0,0,0,.06); }
+    h1 { margin:0 0 8px; font-size:24px; }
+    p { color:var(--muted); margin:8px 0 16px; }
+    .warning { background:#fff7e6; border-left:4px solid #d69e22; padding:12px 14px; margin:16px 0; color:#55431a; }
+    .row { display:flex; flex-wrap:wrap; gap:12px; align-items:end; margin:16px 0; }
+    .field { flex:1 1 220px; min-width:0; }
+    label { display:block; font-weight:700; margin-bottom:7px; }
+    input[type=file], select { width:100%; border:1px solid var(--border); border-radius:9px; padding:12px; background:#fff; font:inherit; }
+    button { border:0; border-radius:9px; padding:13px 18px; font-weight:700; background:var(--red); color:#fff; cursor:pointer; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .status { margin:16px 0; padding:12px 14px; border-radius:10px; background:#f4f6f8; border:1px solid var(--border); }
+    .status.ok { background:#ecf8ef; border-color:#b8dfc1; color:#176b34; }
+    .status.error { background:#fff0f0; border-color:#edc1c1; color:#8c2020; }
+    .summary { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin:14px 0; }
+    .metric { padding:12px; border:1px solid var(--border); border-radius:10px; background:#fbfcfd; }
+    .metric strong { display:block; font-size:22px; }
+    .metric span { color:var(--muted); font-size:12px; }
+    .file-row { border-top:1px solid #eceff2; padding:10px 0; display:grid; grid-template-columns:1fr auto; gap:8px; align-items:center; }
+    .file-name { overflow-wrap:anywhere; font-weight:600; }
+    .small { font-size:12px; color:var(--muted); }
+    .pill { border-radius:999px; padding:4px 9px; font-size:12px; font-weight:700; background:#eef1f4; white-space:nowrap; }
+    .pill.success { background:#e7f6eb; color:#176b34; }
+    .pill.fail { background:#fdeaea; color:#a32323; }
+    .pill.wait { background:#fff4d9; color:#805b00; }
+    .foot { margin-top:18px; font-size:12px; color:var(--muted); }
+    #bridge-frame { position:absolute; width:1px; height:1px; left:-10000px; top:-10000px; border:0; }
+    @media(max-width:520px) { .card{padding:17px;} h1{font-size:21px;} .summary{grid-template-columns:repeat(3,minmax(0,1fr));} .metric strong{font-size:18px;} }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <main class="card">
+      <h1>SANY QC — Native Blob Bridge Pilot v2.3</h1>
+      <p>Uji pengiriman file original dari browser ke Apps Script sebagai Blob, lalu disimpan sementara ke Google Drive. Tidak memakai Base64 di jalur pengujian ini.</p>
+
+      <div class="warning">
+        <strong>Hanya untuk pengujian ADMIN.</strong><br>
+        Gunakan foto dummy/tidak sensitif. File dibuat sementara di folder permanen PART lalu dipindahkan ke Sampah. Pilot ini tidak menulis QC_DOCUMENTATION atau QC_UPLOAD_LOG.
+      </div>
+
+      <div id="auth-status" class="status">Memeriksa sesi login Firebase…</div>
+      <div id="bridge-status" class="status">Menghubungkan ke Apps Script HTML Service…</div>
+
+      <div class="row">
+        <div class="field">
+          <label for="photos">Pilih foto uji</label>
+          <input id="photos" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple>
+          <div class="small">Maksimal 5 MB per foto. File dikirim original tanpa resize atau kompresi.</div>
+        </div>
+        <div class="field" style="flex:0 1 180px">
+          <label for="concurrency">Upload paralel</label>
+          <select id="concurrency">
+            <option value="1">1 proses</option>
+            <option value="2" selected>2 proses</option>
+            <option value="4">4 proses</option>
+            <option value="8">8 proses</option>
+          </select>
+        </div>
+      </div>
+
+      <button id="run-test" type="button" disabled>Mulai Tes Native Blob</button>
+
+      <div class="summary">
+        <div class="metric"><strong id="success-count">0</strong><span>Berhasil</span></div>
+        <div class="metric"><strong id="failed-count">0</strong><span>Gagal</span></div>
+        <div class="metric"><strong id="total-time">—</strong><span>Total detik</span></div>
+      </div>
+      <div id="result-status" class="status">Pilih satu foto dulu untuk tes awal.</div>
+      <div id="file-results"></div>
+
+      <div class="foot">
+        Browser parent dan Apps Script bridge berkomunikasi melalui postMessage ber-origin terbatas. File/Blob dikirim sebagai structured-clone object, bukan string Base64. Google Apps Script HTML Service menerima form file-input sebagai Blob melalui google.script.run bila serialisasi form berjalan sesuai dokumentasi.
+      </div>
+    </main>
+  </div>
+
+  <iframe id="bridge-frame" title="SANY QC Native Blob Bridge"></iframe>
+
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <script src="./firebase-config.js"></script>
+  <script>
+    'use strict';
+
+    const BRIDGE_API_URL = 'https://script.google.com/macros/s/AKfycbyp8c-1v-sJkJxwa02nR5BpQdipayr82sotT9fha_7IkXX4nFRCt-xHI-gCP-nM0q8dpg/exec';
+    const TRUSTED_PARENT_ORIGIN = 'https://aprilshii26-design.github.io';
+    const MAX_FILE_BYTES = 5 * 1024 * 1024;
+    const ALLOWED_MIME = new Set(['image/jpeg','image/png','image/webp','image/heic','image/heif']);
+
+    const frame = document.getElementById('bridge-frame');
+    const runButton = document.getElementById('run-test');
+    const fileInput = document.getElementById('photos');
+    const concurrencyInput = document.getElementById('concurrency');
+    const authStatus = document.getElementById('auth-status');
+    const bridgeStatus = document.getElementById('bridge-status');
+    const resultStatus = document.getElementById('result-status');
+    const fileResults = document.getElementById('file-results');
+
+    const nonce = createNonce();
+    let bridgeOrigin = '';
+    let bridgeReadyResolve;
+    let bridgeReadyReject;
+    let currentUser = null;
+    let running = false;
+    const pending = new Map();
+
+    function createNonce() {
+      const bytes = new Uint8Array(24);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, b => b.toString(16).padStart(2,'0')).join('');
+    }
+
+    function setStatus(node, text, kind) {
+      node.textContent = text;
+      node.className = 'status' + (kind ? ' ' + kind : '');
+    }
+
+    function isTrustedAppsScriptOrigin(origin) {
+      try {
+        const url = new URL(origin);
+        const host = url.hostname.toLowerCase();
+        return url.protocol === 'https:' &&
+          (host === 'script.google.com' || host === 'googleusercontent.com' || host.endsWith('.googleusercontent.com'));
+      } catch (_) { return false; }
+    }
+
+    function waitForBridge(timeoutMs) {
+      return new Promise((resolve, reject) => {
+        bridgeReadyResolve = resolve;
+        bridgeReadyReject = reject;
+        window.setTimeout(() => {
+          if (!bridgeOrigin) reject(new Error('Apps Script bridge belum memberi respons. Periksa deployment dan doGet.'));
+        }, timeoutMs);
+      });
+    }
+
+    window.addEventListener('message', event => {
+      if (!isTrustedAppsScriptOrigin(event.origin)) return;
+      const message = event.data;
+      if (!message || message.nonce !== nonce || message.bridge !== 'SANY_QC_NATIVE_BLOB_V23') return;
+
+      if (message.type === 'SANY_QC_NATIVE_BLOB_READY') {
+        bridgeOrigin = event.origin;
+        setStatus(bridgeStatus, 'Apps Script Native Blob Bridge terhubung.', 'ok');
+        if (bridgeReadyResolve) {
+          bridgeReadyResolve(true);
+          bridgeReadyResolve = null;
+          bridgeReadyReject = null;
+        }
+        return;
+      }
+
+      if (message.type === 'SANY_QC_NATIVE_BLOB_RESULT') {
+        const item = pending.get(message.requestId);
+        if (!item) return;
+        pending.delete(message.requestId);
+        window.clearTimeout(item.timer);
+        if (message.ok) item.resolve(message.result);
+        else item.reject(new Error(message.error || 'Native Blob upload gagal.'));
+      }
+    });
+
+    function loadBridge() {
+      const bridgeUrl = new URL(BRIDGE_API_URL);
+      bridgeUrl.searchParams.set('mode', 'qcNativeBlobBridge');
+      bridgeUrl.searchParams.set('nonce', nonce);
+      frame.src = bridgeUrl.toString();
+      return waitForBridge(30000);
+    }
+
+    function waitForFirebaseUser() {
+      return new Promise((resolve, reject) => {
+        if (typeof firebase === 'undefined' || !firebase.auth) {
+          reject(new Error('Firebase belum dimuat. Pastikan firebase-config.js tersedia di root GitHub.'));
+          return;
+        }
+        let unsubscribe = null;
+        const timer = window.setTimeout(() => {
+          if (unsubscribe) unsubscribe();
+          reject(new Error('Sesi Firebase belum terdeteksi. Login dahulu melalui aplikasi SANY Inventory di browser yang sama.'));
+        }, 30000);
+        unsubscribe = firebase.auth().onAuthStateChanged(user => {
+          if (!user) return;
+          currentUser = user;
+          window.clearTimeout(timer);
+          if (unsubscribe) unsubscribe();
+          resolve(user);
+        }, error => {
+          window.clearTimeout(timer);
+          if (unsubscribe) unsubscribe();
+          reject(error);
+        });
+      });
+    }
+
+    async function sendBlobToBridge(file, idToken) {
+      if (!bridgeOrigin) throw new Error('Bridge belum siap.');
+      const requestId = 'nb-' + createNonce();
+      const startedAt = performance.now();
+
+      const promise = new Promise((resolve, reject) => {
+        const timer = window.setTimeout(() => {
+          pending.delete(requestId);
+          reject(new Error('Waktu tunggu upload habis. Periksa status folder PART sebelum mengulang.'));
+        }, 180000);
+        pending.set(requestId, {resolve, reject, timer});
+      });
+
+      try {
+        frame.contentWindow.postMessage({
+          type: 'SANY_QC_NATIVE_BLOB_UPLOAD',
+          nonce: nonce,
+          requestId: requestId,
+          idToken: idToken,
+          file: file,
+          fileName: file.name,
+          mimeType: file.type || 'image/jpeg',
+          fileSize: file.size,
+          lastModified: file.lastModified || Date.now()
+        }, bridgeOrigin);
+      } catch (error) {
+        const item = pending.get(requestId);
+        if (item) {
+          window.clearTimeout(item.timer);
+          pending.delete(requestId);
+        }
+        throw new Error('Browser gagal mengirim File/Blob ke bridge: ' + (error.message || error));
+      }
+
+      const result = await promise;
+      return {
+        result: result,
+        clientRoundTripMs: Math.round(performance.now() - startedAt)
+      };
+    }
+
+    function addFileRow(file) {
+      const row = document.createElement('div');
+      row.className = 'file-row';
+      const text = document.createElement('div');
+      const name = document.createElement('div');
+      name.className = 'file-name';
+      name.textContent = file.name;
+      const meta = document.createElement('div');
+      meta.className = 'small';
+      meta.textContent = (file.size / 1024 / 1024).toFixed(2) + ' MB';
+      text.append(name, meta);
+      const status = document.createElement('span');
+      status.className = 'pill wait';
+      status.textContent = 'MENUNGGU';
+      row.append(text, status);
+      fileResults.appendChild(row);
+      return status;
+    }
+
+    async function runWorker(files, statuses, results, getNext, idToken) {
+      while (true) {
+        const index = getNext();
+        if (index >= files.length) return;
+        const file = files[index];
+        const status = statuses[index];
+        status.textContent = 'MENGUNGGAH';
+        status.className = 'pill wait';
+
+        try {
+          const response = await sendBlobToBridge(file, idToken);
+          results[index] = {ok:true, file:file, response:response};
+          status.textContent = response.result.cleanupStatus === 'MOVED_TO_TRASH' ? 'LULUS · DIBERSIHKAN' : 'UPLOAD OK · CEK SAMPAH';
+          status.className = 'pill success';
+          console.info('[SANY QC BLOB PILOT] File completed', {
+            fileName:file.name, fileSize:file.size,
+            clientRoundTripMs:response.clientRoundTripMs,
+            serverTimings:response.result.timings,
+            cleanupStatus:response.result.cleanupStatus
+          });
+        } catch (error) {
+          results[index] = {ok:false, file:file, error:String(error.message || error)};
+          status.textContent = 'GAGAL';
+          status.className = 'pill fail';
+          console.error('[SANY QC BLOB PILOT] File failed', file.name, error);
+        }
+      }
+    }
+
+    runButton.addEventListener('click', async () => {
+      if (running) return;
+      const files = Array.from(fileInput.files || []);
+      if (!files.length) {
+        setStatus(resultStatus, 'Pilih minimal satu foto uji.', 'error');
+        return;
+      }
+      for (const file of files) {
+        if (file.size < 1 || file.size > MAX_FILE_BYTES) {
+          setStatus(resultStatus, 'Ukuran foto harus 0–5 MB: ' + file.name, 'error');
+          return;
+        }
+        if (file.type && !ALLOWED_MIME.has(file.type.toLowerCase())) {
+          setStatus(resultStatus, 'Format tidak didukung: ' + file.name, 'error');
+          return;
+        }
+      }
+      if (!currentUser || !bridgeOrigin) {
+        setStatus(resultStatus, 'Firebase atau bridge belum siap.', 'error');
+        return;
+      }
+
+      running = true;
+      runButton.disabled = true;
+      fileInput.disabled = true;
+      concurrencyInput.disabled = true;
+      fileResults.replaceChildren();
+      setStatus(resultStatus, 'Menjalankan Native Blob upload. File tetap original.', '');
+      const statuses = files.map(addFileRow);
+      const results = new Array(files.length);
+      const concurrency = Math.min(8, Math.max(1, Number(concurrencyInput.value) || 2));
+      const startedAt = performance.now();
+
+      try {
+        const idToken = await currentUser.getIdToken();
+        let nextIndex = 0;
+        const getNext = () => nextIndex++;
+        await Promise.all(Array.from(
+          {length: Math.min(concurrency, files.length)},
+          () => runWorker(files, statuses, results, getNext, idToken)
+        ));
+
+        const durationMs = Math.round(performance.now() - startedAt);
+        const succeeded = results.filter(r => r && r.ok).length;
+        const failed = results.filter(r => r && !r.ok).length;
+        const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
+        const cleanupFailed = results.filter(r => r && r.ok && r.response.result.cleanupStatus !== 'MOVED_TO_TRASH').length;
+
+        document.getElementById('success-count').textContent = String(succeeded);
+        document.getElementById('failed-count').textContent = String(failed);
+        document.getElementById('total-time').textContent = (durationMs / 1000).toFixed(2);
+        setStatus(
+          resultStatus,
+          `Selesai: ${succeeded} berhasil, ${failed} gagal · ${(totalBytes / 1024 / 1024).toFixed(2)} MB · paralel ${concurrency}` +
+            (cleanupFailed ? ` · ${cleanupFailed} file perlu dicek di PART` : ' · file uji dipindahkan ke Sampah'),
+          failed ? 'error' : 'ok'
+        );
+        console.info('[SANY QC BLOB PILOT] Queue completed', {
+          transport:'GOOGLE_SCRIPT_RUN_FORM_BLOB',
+          photoCount:files.length,
+          succeeded:succeeded,
+          failed:failed,
+          concurrency:concurrency,
+          totalBytes:totalBytes,
+          durationMs:durationMs,
+          effectiveMBps:durationMs ? Number((totalBytes / 1024 / 1024 / (durationMs / 1000)).toFixed(3)) : 0,
+          averageClientRoundTripMs:results.filter(r=>r&&r.ok).length
+            ? Math.round(results.filter(r=>r&&r.ok).reduce((s,r)=>s+r.response.clientRoundTripMs,0)/succeeded) : 0,
+          cleanupFailed:cleanupFailed
+        });
+      } catch (error) {
+        setStatus(resultStatus, String(error.message || error), 'error');
+      } finally {
+        running = false;
+        runButton.disabled = false;
+        fileInput.disabled = false;
+        concurrencyInput.disabled = false;
+      }
+    });
+
+    async function initializePilot() {
+      try {
+        setStatus(authStatus, 'Menunggu sesi Firebase…', '');
+        await waitForFirebaseUser();
+        setStatus(authStatus, 'Login Firebase terdeteksi: ' + currentUser.email + '. Server tetap akan memverifikasi role ADMIN.', 'ok');
+      } catch (error) {
+        setStatus(authStatus, error.message || String(error), 'error');
+      }
+
+      try {
+        await loadBridge();
+      } catch (error) {
+        setStatus(bridgeStatus, error.message || String(error), 'error');
+      }
+
+      runButton.disabled = !(currentUser && bridgeOrigin);
+    }
+
+    initializePilot();
+  </script>
+</body>
+</html>
