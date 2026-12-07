@@ -1,8 +1,8 @@
-/* SANY Inventory PWA service worker v2.1.1 — Self Pickup-style photo compression */
+/* SANY Inventory PWA service worker v2.1.2 — Self Pickup-style photo compression */
 'use strict';
 
 const CACHE_PREFIX = 'sany-inventory-shell-';
-const CACHE_NAME = CACHE_PREFIX + '2.1.1';
+const CACHE_NAME = CACHE_PREFIX + '2.1.2';
 
 function appUrl(path) {
   return new URL(path, self.registration.scope).toString();
