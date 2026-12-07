@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#D71920">
+  <title>SANY QC — Google Forms-style Upload Pilot v2.4</title>
+  <style>
+    *{box-sizing:border-box}body{margin:0;background:#f3f4f6;color:#20232a;font:14px/1.45 Arial,sans-serif}.wrap{max-width:900px;margin:0 auto;padding:16px}.head{background:#fff;border:1px solid #e1e5ea;border-radius:14px;padding:16px;margin-bottom:12px}.head h1{font-size:20px;margin:0 0 6px}.head p{color:#667085;margin:0}.status{padding:10px 12px;border-radius:9px;background:#f2f4f7;margin-top:10px}.status.ok{background:#eaf7ee;color:#176b34}.status.err{background:#fff0f0;color:#982525}iframe{display:block;width:100%;height:720px;border:0;border-radius:14px;background:transparent}@media(max-width:600px){.wrap{padding:8px}.head{padding:12px}iframe{height:850px}}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="head">
+      <h1>SANY QC — Google Forms-style Native Upload Pilot v2.4</h1>
+      <p>Uji file input native di Apps Script HTML Service. File dipilih di dalam bridge, lalu form dikirim sebagai Blob ke Apps Script; tidak ada Base64 pada jalur upload.</p>
+      <div id="authStatus" class="status">Memeriksa sesi Firebase…</div>
+      <div id="bridgeStatus" class="status">Menghubungkan ke Apps Script…</div>
+    </section>
+    <iframe id="bridgeFrame" title="SANY QC Google Forms-style Upload Bridge"></iframe>
+  </main>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <script src="./firebase-config.js"></script>
+  <script>
+    'use strict';
+    const WEB_APP_URL='https://script.google.com/macros/s/AKfycbyp8c-1v-sJkJxwa02nR5BpQdipayr82sotT9fha_7IkXX4nFRCt-xHI-gCP-nM0q8dpg/exec';
+    const TRUSTED_PARENT_ORIGIN='https://aprilshii26-design.github.io';
+    const nonce=Array.from(crypto.getRandomValues(new Uint8Array(24)),b=>b.toString(16).padStart(2,'0')).join('');
+    const frame=document.getElementById('bridgeFrame');
+    const authStatus=document.getElementById('authStatus');
+    const bridgeStatus=document.getElementById('bridgeStatus');
+    let bridgeOrigin='';let firebaseUser=null;let ready=false;
+    function status(node,text,kind){node.textContent=text;node.className='status'+(kind?' '+kind:'');}
+    function trustedOrigin(origin){try{const u=new URL(origin);return u.protocol==='https:'&&(u.hostname==='script.google.com'||u.hostname==='googleusercontent.com'||u.hostname.endsWith('.googleusercontent.com'));}catch(_){return false;}}
+    function sendAuth(){if(!ready||!firebaseUser||!bridgeOrigin)return;firebaseUser.getIdToken().then(token=>frame.contentWindow.postMessage({type:'SANY_QC_GFORMS_AUTH',bridge:'SANY_QC_GFORMS_STYLE_V24',nonce:nonce,idToken:token},bridgeOrigin)).catch(error=>status(authStatus,'Gagal mengambil Firebase ID Token: '+error.message,'err'));}
+    window.addEventListener('message',event=>{
+      if(!trustedOrigin(event.origin))return;const data=event.data;if(!data||data.nonce!==nonce||data.bridge!=='SANY_QC_GFORMS_STYLE_V24')return;
+      if(data.type==='SANY_QC_GFORMS_BRIDGE_READY'){bridgeOrigin=event.origin;ready=true;status(bridgeStatus,'Apps Script bridge terhubung.','ok');sendAuth();return;}
+      if(data.type==='SANY_QC_GFORMS_AUTH_OK'){status(authStatus,'Login terverifikasi: '+data.email+' | '+data.role,'ok');return;}
+      if(data.type==='SANY_QC_GFORMS_AUTH_FAILED'){status(authStatus,'Autentikasi gagal: '+data.message,'err');return;}
+      if(data.type==='SANY_QC_GFORMS_QUEUE_COMPLETE'){status(bridgeStatus,`Upload selesai: ${data.succeeded}/${data.photoCount} berhasil · ${data.durationMs} ms · paralel ${data.concurrency}`,'ok');return;}
+      if(data.type==='SANY_QC_GFORMS_CLEANUP_COMPLETE'){status(bridgeStatus,`Cleanup selesai: ${data.movedToTrash} file dipindahkan ke Sampah.`,'ok');}
+    });
+    function waitForUser(){return new Promise((resolve,reject)=>{if(typeof firebase==='undefined'||!firebase.auth){reject(new Error('firebase-config.js tidak termuat.'));return;}let unsub;const timer=setTimeout(()=>{if(unsub)unsub();reject(new Error('Sesi Firebase tidak ditemukan. Login melalui aplikasi Inventory pada browser yang sama.'));},30000);unsub=firebase.auth().onAuthStateChanged(user=>{if(!user)return;firebaseUser=user;clearTimeout(timer);if(unsub)unsub();resolve(user);},error=>{clearTimeout(timer);if(unsub)unsub();reject(error);});});}
+    async function start(){try{await waitForUser();status(authStatus,'Firebase login terdeteksi. Menunggu bridge…','ok');const u=new URL(WEB_APP_URL);u.searchParams.set('mode','qcGoogleFormsStylePilotV24');u.searchParams.set('nonce',nonce);frame.src=u.toString();}catch(error){status(authStatus,error.message,'err');}}
+    start();
+  </script>
+</body>
+</html>
